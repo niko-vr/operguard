@@ -1,6 +1,6 @@
 [package]
 name = "operguard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Cross-agent PreToolUse safety gate with a native Windows confirmation dialog (No / Explain / Allow once) for Freebuff, OpenCode, Cursor, and Claude Code."
 license = "MIT"
