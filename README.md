@@ -63,8 +63,8 @@ operguard --freebuff --root <dir>     # Freebuff PreToolUse hook
 operguard --opencode --root <dir>     # OpenCode hook (--lite alias supported)
 operguard --cursor   --root <dir>     # Cursor beforeShellExecution hook
 operguard --claude   --root <dir>     # Claude Code PreToolUse hook
-operguard request --reason "..." --command '<exact>' [--cwd <dir>] [--timeout-secs 60] [--shell auto|pwsh|cmd|bash]
-operguard request --reason "..." --path "<file>" [--cwd <dir>] [--timeout-secs 60]
+operguard request --reason "..." --command '<exact>' [--cwd <dir>] [--timeout-secs 60] [--tg-timeout-secs 300] [--shell auto|pwsh|cmd|bash]
+operguard request --reason "..." --path "<file>" [--cwd <dir>] [--timeout-secs 60] [--tg-timeout-secs 300]
 operguard init [freebuff|opencode|cursor|claude|all] [--dry-run]
 operguard policy [--write] [--strict-boundary]
 operguard doctor
@@ -72,6 +72,7 @@ operguard doctor
 
 - **Command approval:** runs that exact approved command once in-memory (no chaining). `--shell bash` on Windows prefers Git Bash over WSL `System32\bash.exe`.
 - **Distinct exit codes on `request`:** `0` / command exit code when approved, `2` when explicitly rejected (`No`, `Esc`, closed dialog) or `Explain`, and **`124`** on timeout (owner did not respond — not treated as a rejection).
+- **Optional Telegram fallback (only on local timeout):** when configured via `policy.json` (`"telegram"`) or `OPERGUARD_TELEGRAM_BOT_TOKEN` + `OPERGUARD_TELEGRAM_CHAT_ID`, a local dialog timeout sends a redacted card with **No / Explain / Allow once** inline buttons and waits 5 minutes (`300 s`, configurable via `telegram.timeout_secs` or `--tg-timeout-secs`). If answered on the laptop, Telegram is never called.
 - **File approval (`--path`):** writes a single-use, 120-second grant to `%LOCALAPPDATA%\operguard\grants.json` (hard-blocked from agent edits) so the next `write_file`/`edit` to that exact canonical file passes once.
 - **Hard blocks** (`.env` / `keys.env` / `.dev.vars` reads, SSH/cloud creds, env dumps, disk wipes, and edits to `operguard/grants.json`) can never be overridden. Edits to `operguard/policy.json` and oversized commands ask via `operguard request`.
 - **Write boundary:** `--freebuff` respects `enforce_write_boundary` in `policy.json` (`false` by default) instead of forcing workspace-only writes.
@@ -89,6 +90,7 @@ Every field is optional — omitted fields inherit the built-in defaults, and al
 |---|---|
 | `trash_hint` | Suggested Recycle Bin command shown on delete blocks only |
 | `dialog_timeout_secs` | Default `request` timeout in seconds (`10..=600`, exits `124` on timeout) |
+| `telegram` | Optional `{ "enabled": true, "token_env": "...", "chat_id_env": "...", "env_file": "~/.secrets/.env", "timeout_secs": 300 }` fallback after local timeout |
 | `extra_protected_prefixes` | Relative paths/prefixes (or `*.db`) requiring confirmation on write |
 | `extra_secret_sinks` | Glob patterns allowed to hold secret-looking content |
 | `extra_cred_paths` | Regexes for credential files hard-blocked on read / confirmable on copy |

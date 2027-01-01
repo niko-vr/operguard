@@ -58,6 +58,7 @@ pub struct Policy {
     pub extra_hard_blocks: Vec<ExtraRule>,
     pub extra_requestables: Vec<ExtraRule>,
     pub allow_command_patterns: Vec<String>,
+    pub telegram: Option<crate::telegram::TelegramConfig>,
     #[serde(skip)]
     pub compiled: Option<CompiledExtras>,
 }
@@ -151,6 +152,7 @@ impl Default for Policy {
             extra_hard_blocks: Vec::new(),
             extra_requestables: Vec::new(),
             allow_command_patterns: Vec::new(),
+            telegram: None,
             compiled: None,
         }
     }

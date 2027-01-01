@@ -9,6 +9,7 @@ mod init;
 mod policy;
 mod prompt;
 mod rules;
+mod telegram;
 
 use policy::{
     FILE_GRANT_TTL_SECS, add_file_grant, consume_file_grants, default_config_path, default_log_dir,
@@ -56,6 +57,9 @@ enum SubCmd {
         /// Dialog timeout in seconds (10..=600; exits 124 on timeout; defaults to policy dialog_timeout_secs)
         #[arg(long)]
         timeout_secs: Option<u64>,
+        /// Telegram fallback timeout in seconds after local timeout (10..=1800; defaults to policy telegram.timeout_secs or 300)
+        #[arg(long)]
+        tg_timeout_secs: Option<u64>,
         /// Shell used to run the approved command (auto, pwsh, cmd, or bash)
         #[arg(long, default_value = "auto")]
         shell: String,
@@ -436,6 +440,38 @@ fn run_approved_command(shell: &str, command: &str, cwd: &Path) -> Result<u8> {
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
+fn ask_owner_with_fallback(
+    info: &prompt::PromptInfo<'_>,
+    tg_timeout_opt: Option<u64>,
+    env_values: &[String],
+    policy: &policy::Policy,
+) -> (prompt::Decision, Option<u64>) {
+    let local = prompt::ask_owner(info);
+    if local != prompt::Decision::Timeout {
+        return (local, None);
+    }
+    let Some(creds) = telegram::resolve_credentials(policy, tg_timeout_opt) else {
+        return (prompt::Decision::Timeout, None);
+    };
+    let tg_secs = creds.timeout_secs;
+    log_event(
+        "request:tg-fallback",
+        "telegram",
+        Some(info.command),
+        Some(info.risk_reason),
+        env_values,
+        Some(policy),
+    );
+    match telegram::ask_owner_telegram(info, info.timeout_secs, &creds, env_values, policy) {
+        Ok(dec) => (dec, Some(tg_secs)),
+        Err(err) => {
+            log_error(&format!("telegram fallback error: {err:#}"));
+            eprintln!("OPERGUARD TELEGRAM ERROR: {err:#} (failing closed as timeout).");
+            (prompt::Decision::Timeout, Some(tg_secs))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_request(
     reason: String,
@@ -443,6 +479,7 @@ fn run_request(
     path: Option<String>,
     cwd_opt: Option<PathBuf>,
     timeout_opt: Option<u64>,
+    tg_timeout_opt: Option<u64>,
     shell: String,
     risk_override: Option<String>,
     preview_bmp: Option<PathBuf>,
@@ -517,9 +554,16 @@ fn run_request(
                 cwd: &cwd,
                 timeout_secs,
             };
-            match prompt::ask_owner(&info) {
+            let (decision, tg_secs) =
+                ask_owner_with_fallback(&info, tg_timeout_opt, &env_values, &policy);
+            match decision {
                 prompt::Decision::AllowOnce => {
-                    log_event("request:allow", "shell", Some(&cmd), None, &env_values, Some(&policy));
+                    let evt = if tg_secs.is_some() {
+                        "request:allow-tg"
+                    } else {
+                        "request:allow"
+                    };
+                    log_event(evt, "shell", Some(&cmd), None, &env_values, Some(&policy));
                     match run_approved_command(&shell, &cmd, &cwd) {
                         Ok(code) => code,
                         Err(err) => {
@@ -530,8 +574,13 @@ fn run_request(
                     }
                 }
                 prompt::Decision::Explain => {
+                    let evt = if tg_secs.is_some() {
+                        "request:explain-tg"
+                    } else {
+                        "request:explain"
+                    };
                     log_event(
-                        "request:explain",
+                        evt,
                         "shell",
                         Some(&cmd),
                         Some(&hit.reason),
@@ -554,16 +603,29 @@ fn run_request(
                         &env_values,
                         Some(&policy),
                     );
-                    eprintln!(
-                        "OPERGUARD TIMEOUT: no response within {timeout_secs}s (not a rejection — \
-                         the owner did not answer). Nothing was executed. You may ask again when \
-                         they are back; do not work around the gate."
-                    );
+                    if let Some(tg) = tg_secs {
+                        eprintln!(
+                            "OPERGUARD TIMEOUT: no response within {timeout_secs}s locally or {tg}s in Telegram \
+                             (not a rejection — the owner did not answer). Nothing was executed. You may ask \
+                             again when they are back; do not work around the gate."
+                        );
+                    } else {
+                        eprintln!(
+                            "OPERGUARD TIMEOUT: no response within {timeout_secs}s (not a rejection — \
+                             the owner did not answer). Nothing was executed. You may ask again when \
+                             they are back; do not work around the gate."
+                        );
+                    }
                     124
                 }
                 prompt::Decision::Deny => {
+                    let evt = if tg_secs.is_some() {
+                        "request:deny-tg"
+                    } else {
+                        "request:deny"
+                    };
                     log_event(
-                        "request:deny",
+                        evt,
                         "shell",
                         Some(&cmd),
                         Some(&hit.reason),
@@ -617,15 +679,22 @@ fn run_request(
                 cwd: &cwd,
                 timeout_secs,
             };
-            match prompt::ask_owner(&info) {
+            let (decision, tg_secs) =
+                ask_owner_with_fallback(&info, tg_timeout_opt, &env_values, &policy);
+            match decision {
                 prompt::Decision::AllowOnce => {
                     if let Err(err) = add_file_grant(&resolved, FILE_GRANT_TTL_SECS) {
                         log_error(&format!("grant write error: {err:#}"));
                         eprintln!("OPERGUARD GRANT ERROR: {err:#}");
                         return 1;
                     }
+                    let evt = if tg_secs.is_some() {
+                        "request:allow-path-tg"
+                    } else {
+                        "request:allow-path"
+                    };
                     log_event(
-                        "request:allow-path",
+                        evt,
                         "write_file",
                         Some(&raw_path),
                         None,
@@ -639,8 +708,13 @@ fn run_request(
                     0
                 }
                 prompt::Decision::Explain => {
+                    let evt = if tg_secs.is_some() {
+                        "request:explain-tg"
+                    } else {
+                        "request:explain"
+                    };
                     log_event(
-                        "request:explain",
+                        evt,
                         "write_file",
                         Some(&raw_path),
                         Some(&hit.reason),
@@ -662,16 +736,29 @@ fn run_request(
                         &env_values,
                         Some(&policy),
                     );
-                    eprintln!(
-                        "OPERGUARD TIMEOUT: no response within {timeout_secs}s (not a rejection — \
-                         the owner did not answer). No write grant was created. You may ask again \
-                         when they are back; do not work around the gate."
-                    );
+                    if let Some(tg) = tg_secs {
+                        eprintln!(
+                            "OPERGUARD TIMEOUT: no response within {timeout_secs}s locally or {tg}s in Telegram \
+                             (not a rejection — the owner did not answer). No write grant was created. You may \
+                             ask again when they are back; do not work around the gate."
+                        );
+                    } else {
+                        eprintln!(
+                            "OPERGUARD TIMEOUT: no response within {timeout_secs}s (not a rejection — \
+                             the owner did not answer). No write grant was created. You may ask again \
+                             when they are back; do not work around the gate."
+                        );
+                    }
                     124
                 }
                 prompt::Decision::Deny => {
+                    let evt = if tg_secs.is_some() {
+                        "request:deny-tg"
+                    } else {
+                        "request:deny"
+                    };
                     log_event(
-                        "request:deny",
+                        evt,
                         "write_file",
                         Some(&raw_path),
                         Some(&hit.reason),
@@ -698,16 +785,22 @@ fn run_doctor(policy_path: Option<&Path>) -> u8 {
     let home = user_home();
     let cfg = policy_path.map(PathBuf::from).unwrap_or_else(default_config_path);
     let log_dir = default_log_dir();
-    let (policy_ok, policy_src, custom_rules) = match load_policy(policy_path) {
-        Ok((p, Some(path))) => ("ok", path.display().to_string(), p.custom_rules_count()),
+    let (policy_ok, policy_src, custom_rules, tg_status) = match load_policy(policy_path) {
+        Ok((p, Some(path))) => (
+            "ok",
+            path.display().to_string(),
+            p.custom_rules_count(),
+            telegram::status(&p),
+        ),
         Ok((p, None)) => (
             "ok (built-in default)",
             cfg.display().to_string(),
             p.custom_rules_count(),
+            telegram::status(&p),
         ),
         Err(e) => {
             eprintln!("policy error: {e:#}");
-            ("error", cfg.display().to_string(), 0)
+            ("error", cfg.display().to_string(), 0, "unknown")
         }
     };
 
@@ -719,6 +812,7 @@ fn run_doctor(policy_path: Option<&Path>) -> u8 {
         "policy_status": policy_ok,
         "policy_path": policy_src,
         "custom_rules": custom_rules,
+        "telegram_fallback": tg_status,
         "log_dir": log_dir.display().to_string(),
         "detected_configs": {
             "freebuff_hooks": home.join(".agents").join("hooks.json").is_file(),
@@ -746,6 +840,7 @@ fn main() -> ExitCode {
             path,
             cwd,
             timeout_secs,
+            tg_timeout_secs,
             shell,
             risk,
             preview_bmp,
@@ -755,6 +850,7 @@ fn main() -> ExitCode {
             path,
             cwd,
             timeout_secs,
+            tg_timeout_secs,
             shell,
             risk,
             preview_bmp,
