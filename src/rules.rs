@@ -1,6 +1,7 @@
 use crate::policy::{
-    Policy, RIGHT_NULL, destination_allows_secret, is_allowed_write_path, is_gate_state_path,
-    load_env_values, paths_from_patch, relative_display, resolve_path, secret_hits,
+    Policy, RIGHT_NULL, destination_allows_secret, is_allowed_write_path, is_grants_state_path,
+    is_policy_file_path, load_env_values, paths_from_patch, relative_display, resolve_path,
+    secret_hits,
 };
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -66,7 +67,8 @@ struct RuleRegexes {
     git_gc: Regex,
     gh_danger: Regex,
     cred_path: Regex,
-    gate_state_cmd: Regex,
+    grants_state_cmd: Regex,
+    policy_file_cmd: Regex,
     read_verb: Regex,
     copy_verb: Regex,
     env_path: Regex,
@@ -96,7 +98,7 @@ fn rx() -> &'static RuleRegexes {
         )
         .unwrap(),
         read_env: Regex::new(
-            r"(?i)\b(?:cat|type|get-content|gc|less|more|head|tail|strings|grep|rg|findstr|select-string|awk|sed|perl)\b[^;&|\n]*(?:^|[\\/\s'&])\.env(?:\.(?:local|production|development|test|staging|dev|prod))?(?:[^a-z0-9_.-]|$)",
+            r#"(?i)\b(?:awk|sed|perl)\b[^;&|\n]*(?:^|[\\/\s'"&])(?:[a-z0-9._-]*\.env(?:\.(?:local|production|development|test|staging|dev|prod))?|\.dev\.vars(?:\.(?:local|production|development|test|staging|dev|prod))?)(?:[^a-z0-9_.-]|$)"#,
         )
         .unwrap(),
         bare_env: Regex::new(r"(?:^|[;&|]\s*)env\s*(?:$|[;&|])").unwrap(),
@@ -108,7 +110,7 @@ fn rx() -> &'static RuleRegexes {
         printenv: Regex::new(r"\bprintenv\b").unwrap(),
         env_listing: Regex::new(r"\b(?:get-childitem|gci|ls|dir)\s+env:").unwrap(),
         copy_env: Regex::new(
-            r"(?i)\b(?:cp|copy|xcopy|mv|move|robocopy|tar|zip|7z|rar|compress-archive|expand-archive)\b[^;&|\n]*(?:^|[\\/\s'&])\.env(?:\.(?:local|production|development|test|staging|dev|prod))?(?:[^a-z0-9_.-]|$)",
+            r#"(?i)\b(?:cp|copy|copy-item|xcopy|mv|move|move-item|robocopy|tar|zip|7z|rar|compress-archive|expand-archive)\b[^;&|\n]*(?:^|[\\/\s'"&])(?:[a-z0-9._-]*\.env(?:\.(?:local|production|development|test|staging|dev|prod))?|\.dev\.vars(?:\.(?:local|production|development|test|staging|dev|prod))?)(?:[^a-z0-9_.-]|$)"#,
         )
         .unwrap(),
         curl_pipe: Regex::new(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|zsh|dash|ksh|pwsh|powershell|python\d?|node)\b").unwrap(),
@@ -157,8 +159,12 @@ fn rx() -> &'static RuleRegexes {
             r#"(?i)(?:\.ssh[\\/]+(?:id_(?:rsa|ed25519|ecdsa|dsa)|authorized_keys|[^\\/\s"']+\.(?:pem|ppk))|\.aws[\\/]+credentials|\.kube[\\/]+config|\.config[\\/]+gcloud[\\/]+(?:credentials\.db|application_default_credentials\.json|access_tokens\.db)|\.azure[\\/]+(?:accesstokens\.json|msal_token_cache|azureprofile\.json)|\.docker[\\/]+config\.json|(?:^|[\\/\s"'])(?:\.netrc|_netrc|\.npmrc|\.pypirc|\.git-credentials)|gh[\\/]+hosts\.yml)(?:[^a-z0-9_.-]|$)"#,
         )
         .unwrap(),
-        gate_state_cmd: Regex::new(
-            r#"(?i)\b(?:cp|copy|xcopy|mv|move|rm|del|erase|remove-item|ri|tee|set-content|add-content|out-file|echo|printf)\b[^;&|\n]*operguard[\\/]+(?:grants\.json|grants\.json\.tmp|policy\.json)"#,
+        grants_state_cmd: Regex::new(
+            r#"(?i)\b(?:cp|copy|copy-item|xcopy|mv|move|move-item|rm|del|erase|remove-item|ri|tee|set-content|add-content|out-file|echo|printf)\b[^;&|\n]*operguard[\\/]+(?:grants\.json|grants\.json\.tmp)"#,
+        )
+        .unwrap(),
+        policy_file_cmd: Regex::new(
+            r#"(?i)\b(?:cp|copy|copy-item|xcopy|mv|move|move-item|rm|del|erase|remove-item|ri|tee|set-content|add-content|out-file|echo|printf)\b[^;&|\n]*operguard[\\/]+policy\.json"#,
         )
         .unwrap(),
         read_verb: Regex::new(
@@ -170,7 +176,7 @@ fn rx() -> &'static RuleRegexes {
         )
         .unwrap(),
         env_path: Regex::new(
-            r"(?i)(?:^|[\\/])\.env(?:\.(?:local|production|development|test|staging|dev|prod))?$",
+            r"(?i)(?:^|[\\/])(?:[a-z0-9._-]*\.env(?:\.(?:local|production|development|test|staging|dev|prod))?|\.dev\.vars(?:\.(?:local|production|development|test|staging|dev|prod))?)$",
         )
         .unwrap(),
         git_prefix: Regex::new(r"(?i)\bgit\s+").unwrap(),
@@ -284,10 +290,593 @@ pub fn is_sensitive_env_path(path: &str) -> bool {
     if low.ends_with(".env.example")
         || low.ends_with(".env.sample")
         || low.ends_with(".env.template")
+        || low.ends_with(".dev.vars.example")
+        || low.ends_with(".dev.vars.sample")
+        || low.ends_with(".dev.vars.template")
     {
         return false;
     }
     rx().env_path.is_match(&low)
+}
+
+fn is_sensitive_env_glob(glob: &str) -> bool {
+    let trimmed = glob.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() || trimmed.starts_with('!') {
+        return false;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+    {
+        let prefix = &trimmed[..start];
+        let inner = &trimmed[start + 1..end];
+        let suffix = &trimmed[end + 1..];
+        let mut depth = 0usize;
+        let mut part_start = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    let candidate = format!("{prefix}{}{suffix}", &inner[part_start..i]);
+                    if is_sensitive_env_glob(&candidate) {
+                        return true;
+                    }
+                    part_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let last = format!("{prefix}{}{suffix}", &inner[part_start..]);
+        return is_sensitive_env_glob(&last);
+    }
+
+    let norm = trimmed.replace('\\', "/");
+    if is_sensitive_env_path(&norm) {
+        return true;
+    }
+    let no_lead = norm.trim_start_matches(['*', '?']);
+    if is_sensitive_env_path(no_lead) {
+        return true;
+    }
+    let no_trail_wild = no_lead.trim_end_matches('*');
+    if no_trail_wild != no_lead && is_sensitive_env_path(no_trail_wild) {
+        return true;
+    }
+    if let Some(no_dot_wild) = no_lead.strip_suffix(".*")
+        && is_sensitive_env_path(no_dot_wild)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_sensitive_env_path_or_glob(token: &str) -> bool {
+    let t = token.trim().trim_matches(['"', '\'']);
+    if t.is_empty() {
+        return false;
+    }
+    is_sensitive_env_path(t) || ((t.contains('*') || t.contains('?') || t.contains('{')) && is_sensitive_env_glob(t))
+}
+
+fn split_shell_segments(input: &str) -> Vec<&str> {
+    let mut segs = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => match b {
+                b'\'' | b'"' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b';' | b'\n' | b'\r' => {
+                    let s = input[start..i].trim();
+                    if !s.is_empty() {
+                        segs.push(s);
+                    }
+                    i += 1;
+                    start = i;
+                }
+                b'|' => {
+                    let s = input[start..i].trim();
+                    if !s.is_empty() {
+                        segs.push(s);
+                    }
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    start = i;
+                }
+                b'&' => {
+                    let prev_is_redir = i > 0 && matches!(bytes[i - 1], b'>' | b'<');
+                    let next_is_amp = i + 1 < bytes.len() && bytes[i + 1] == b'&';
+                    if next_is_amp {
+                        let s = input[start..i].trim();
+                        if !s.is_empty() {
+                            segs.push(s);
+                        }
+                        i += 2;
+                        start = i;
+                    } else if !prev_is_redir && i > start && !input[start..i].trim().is_empty() {
+                        let s = input[start..i].trim();
+                        if !s.is_empty() {
+                            segs.push(s);
+                        }
+                        i += 1;
+                        start = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        segs.push(tail);
+    }
+    segs
+}
+
+fn command_basename_lower(token: &str) -> String {
+    let norm = token.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn strip_leading_wrappers(tokens: &[String]) -> &[String] {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "&" || t == "." || t.eq_ignore_ascii_case("command") || t.eq_ignore_ascii_case("exec") {
+            i += 1;
+            continue;
+        }
+        if let Some(eq) = t.find('=')
+            && eq > 0
+            && t[..eq].chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &tokens[i..]
+}
+
+fn split_ps_value_list(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in value.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let s = value[start..i].trim().trim_matches(['"', '\'']);
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = value[start..].trim().trim_matches(['"', '\'']);
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    parts
+}
+
+fn search_cmd_reads_env(cmd: &str, args: &[String]) -> bool {
+    let mut has_explicit_pattern = false;
+    let mut after_double_dash = false;
+    let mut positionals: Vec<&str> = Vec::new();
+
+    #[derive(Clone, Copy)]
+    enum Expect {
+        None,
+        Pattern,
+        File,
+        Glob,
+        RedirIn,
+        Skip,
+    }
+    let mut expect = Expect::None;
+
+    for tok in args {
+        let raw = tok.as_str();
+        match expect {
+            Expect::Pattern => {
+                expect = Expect::None;
+                continue;
+            }
+            Expect::File | Expect::RedirIn => {
+                if split_ps_value_list(raw)
+                    .into_iter()
+                    .any(is_sensitive_env_path_or_glob)
+                {
+                    return true;
+                }
+                expect = Expect::None;
+                continue;
+            }
+            Expect::Glob => {
+                if split_ps_value_list(raw)
+                    .into_iter()
+                    .any(is_sensitive_env_glob)
+                {
+                    return true;
+                }
+                expect = Expect::None;
+                continue;
+            }
+            Expect::Skip => {
+                expect = Expect::None;
+                continue;
+            }
+            Expect::None => {}
+        }
+
+        if raw == "<" {
+            expect = Expect::RedirIn;
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix('<') {
+            if is_sensitive_env_path_or_glob(rest) {
+                return true;
+            }
+            continue;
+        }
+
+        if after_double_dash {
+            positionals.push(raw);
+            continue;
+        }
+
+        if cmd == "findstr" && raw.starts_with('/') && raw.len() >= 2 {
+            let low = raw.to_ascii_lowercase();
+            if let Some(val) = low.strip_prefix("/c:") {
+                let _ = val;
+                has_explicit_pattern = true;
+            } else if let Some(val) = raw.get(3..).filter(|_| low.starts_with("/f:") || low.starts_with("/g:")) {
+                if is_sensitive_env_path_or_glob(val) {
+                    return true;
+                }
+            } else if let Some(val) = raw.get(3..).filter(|_| low.starts_with("/d:")) {
+                if val.split(';').any(is_sensitive_env_path_or_glob) {
+                    return true;
+                }
+            }
+            continue;
+        }
+
+        if cmd == "select-string" || cmd == "sls" {
+            if raw == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            let low = raw.to_ascii_lowercase();
+            if low.starts_with('-') {
+                if let Some((flag, val)) = raw.split_once(':') {
+                    let fl = flag.to_ascii_lowercase();
+                    if fl == "-pattern" {
+                        has_explicit_pattern = true;
+                    } else if fl == "-path" || fl == "-literalpath" {
+                        if split_ps_value_list(val)
+                            .into_iter()
+                            .any(is_sensitive_env_path_or_glob)
+                        {
+                            return true;
+                        }
+                    } else if fl == "-include"
+                        && split_ps_value_list(val)
+                            .into_iter()
+                            .any(is_sensitive_env_glob)
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                match low.as_str() {
+                    "-pattern" => {
+                        has_explicit_pattern = true;
+                        expect = Expect::Pattern;
+                    }
+                    "-path" | "-literalpath" => expect = Expect::File,
+                    "-include" => expect = Expect::Glob,
+                    "-exclude" | "-encoding" | "-context" | "-culture" | "-inputobject" => {
+                        expect = Expect::Skip;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            positionals.push(raw);
+            continue;
+        }
+
+        // rg / grep / egrep / fgrep
+        if raw == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if raw.starts_with("--") {
+            let (flag, val) = match raw.split_once('=') {
+                Some((f, v)) => (f.to_ascii_lowercase(), Some(v)),
+                None => (raw.to_ascii_lowercase(), None),
+            };
+            match flag.as_str() {
+                "--regexp" => {
+                    has_explicit_pattern = true;
+                    if val.is_none() {
+                        expect = Expect::Pattern;
+                    }
+                }
+                "--file" => {
+                    has_explicit_pattern = true;
+                    match val {
+                        Some(v) => {
+                            if is_sensitive_env_path_or_glob(v) {
+                                return true;
+                            }
+                        }
+                        None => expect = Expect::File,
+                    }
+                }
+                "--glob" | "--iglob" | "--include" => match val {
+                    Some(v) => {
+                        if is_sensitive_env_glob(v) {
+                            return true;
+                        }
+                    }
+                    None => expect = Expect::Glob,
+                },
+                "--after-context"
+                | "--before-context"
+                | "--context"
+                | "--max-count"
+                | "--max-depth"
+                | "--max-filesize"
+                | "--threads"
+                | "--type"
+                | "--type-not"
+                | "--type-add"
+                | "--type-clear"
+                | "--replace"
+                | "--color"
+                | "--colors"
+                | "--context-separator"
+                | "--field-context-separator"
+                | "--field-match-separator"
+                | "--path-separator"
+                | "--max-columns"
+                | "--encoding"
+                | "--directories"
+                | "--devices"
+                | "--binary-files"
+                | "--label"
+                | "--exclude"
+                | "--exclude-dir"
+                | "--exclude-from"
+                | "--pre-glob"
+                | "--sort"
+                | "--sortr" => {
+                    if val.is_none() {
+                        expect = Expect::Skip;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if raw.starts_with('-') && raw.len() > 1 {
+            let chars: Vec<char> = raw[1..].chars().collect();
+            let mut idx = 0;
+            while idx < chars.len() {
+                let ch = chars[idx];
+                let rest: String = chars[idx + 1..].iter().collect();
+                match ch {
+                    'e' => {
+                        has_explicit_pattern = true;
+                        if rest.is_empty() {
+                            expect = Expect::Pattern;
+                        }
+                        break;
+                    }
+                    'f' => {
+                        has_explicit_pattern = true;
+                        if rest.is_empty() {
+                            expect = Expect::File;
+                        } else {
+                            let val = rest.strip_prefix('=').unwrap_or(&rest);
+                            if is_sensitive_env_path_or_glob(val) {
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                    'g' => {
+                        if rest.is_empty() {
+                            expect = Expect::Glob;
+                        } else {
+                            let val = rest.strip_prefix('=').unwrap_or(&rest);
+                            if is_sensitive_env_glob(val) {
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                    'A' | 'B' | 'C' | 'm' | 'j' | 't' | 'T' | 'r' | 'M' | 'd' | 'D' => {
+                        if rest.is_empty() {
+                            expect = Expect::Skip;
+                        }
+                        break;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            continue;
+        }
+        positionals.push(raw);
+    }
+
+    let path_args = if has_explicit_pattern {
+        &positionals[..]
+    } else if positionals.len() > 1 {
+        &positionals[1..]
+    } else {
+        &[]
+    };
+    path_args.iter().any(|p| is_sensitive_env_path_or_glob(p))
+}
+
+fn tokens_contain_env_path(args: &[String]) -> bool {
+    let mut expect_redir = false;
+    for tok in args {
+        let raw = tok.as_str();
+        if expect_redir {
+            expect_redir = false;
+            if is_sensitive_env_path_or_glob(raw) {
+                return true;
+            }
+            continue;
+        }
+        if raw == "<" {
+            expect_redir = true;
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix('<') {
+            if is_sensitive_env_path_or_glob(rest) {
+                return true;
+            }
+            continue;
+        }
+        if raw.starts_with('-') {
+            if let Some((flag, val)) = raw.split_once('=').or_else(|| raw.split_once(':')) {
+                let fl = flag.to_ascii_lowercase();
+                if matches!(
+                    fl.as_str(),
+                    "-path"
+                        | "-literalpath"
+                        | "-filepath"
+                        | "-destination"
+                        | "-destinationpath"
+                        | "--path"
+                        | "--file"
+                        | "-include"
+                        | "--include"
+                ) && split_ps_value_list(val)
+                    .into_iter()
+                    .any(is_sensitive_env_path_or_glob)
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if split_ps_value_list(raw)
+            .into_iter()
+            .any(is_sensitive_env_path_or_glob)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn command_reads_env(raw_cmd: &str) -> bool {
+    let r = rx();
+    for seg in split_shell_segments(raw_cmd) {
+        let seg_low = seg.to_ascii_lowercase();
+        let Ok(tokens) = shlex_split_non_posix(seg) else {
+            if r.read_env.is_match(&seg_low)
+                || (r.read_verb.is_match(&seg_low) && r.copy_env.is_match(&seg_low))
+                || (r.read_verb.is_match(&seg_low)
+                    && seg_low.split([' ', '\t', '"', '\'', '\\', '/']).any(is_sensitive_env_path_or_glob))
+            {
+                return true;
+            }
+            continue;
+        };
+        let sliced = strip_leading_wrappers(&tokens);
+        let Some((first, rest)) = sliced.split_first() else {
+            continue;
+        };
+        let cmd = command_basename_lower(first);
+        match cmd.as_str() {
+            "rg" | "grep" | "egrep" | "fgrep" | "findstr" | "select-string" | "sls" => {
+                if search_cmd_reads_env(&cmd, rest) {
+                    return true;
+                }
+            }
+            "cat" | "type" | "get-content" | "gc" | "less" | "more" | "head" | "tail"
+            | "strings" => {
+                if tokens_contain_env_path(rest) {
+                    return true;
+                }
+            }
+            "awk" | "sed" | "perl" => {
+                if tokens_contain_env_path(rest) || r.read_env.is_match(&seg_low) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn command_copies_env(raw_cmd: &str) -> bool {
+    let r = rx();
+    for seg in split_shell_segments(raw_cmd) {
+        let seg_low = seg.to_ascii_lowercase();
+        let Ok(tokens) = shlex_split_non_posix(seg) else {
+            if r.copy_env.is_match(&seg_low) {
+                return true;
+            }
+            continue;
+        };
+        let sliced = strip_leading_wrappers(&tokens);
+        let Some((first, rest)) = sliced.split_first() else {
+            continue;
+        };
+        let cmd = command_basename_lower(first);
+        if matches!(
+            cmd.as_str(),
+            "cp" | "copy"
+                | "copy-item"
+                | "xcopy"
+                | "mv"
+                | "move"
+                | "move-item"
+                | "robocopy"
+                | "tar"
+                | "zip"
+                | "7z"
+                | "rar"
+                | "compress-archive"
+                | "expand-archive"
+        ) && tokens_contain_env_path(rest)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn has_sensitive_cred_path(text: &str, policy: &Policy) -> bool {
@@ -637,12 +1226,7 @@ fn classify_command_depth(
         })
     };
 
-    if command.len() > policy.max_command_chars {
-        return hard(
-            "command is too long to inspect safely; split it into smaller steps".into(),
-            false,
-        );
-    }
+    let too_long = command.len() > policy.max_command_chars;
 
     let raw_cmd = command.replace('\r', " ").replace('\n', " ; ");
     let cmd = normalize_git_invocations(&raw_cmd);
@@ -651,13 +1235,14 @@ fn classify_command_depth(
 
     // --- Hard blocks first (never overridable by allow_command_patterns) ---
     let targets = shell_write_targets(&raw_cmd);
-    if r.gate_state_cmd.is_match(&raw_cmd) || targets.iter().any(|t| is_gate_state_path(t, cwd)) {
-        return hard("editing operguard state or policy files is blocked".into(), false);
+    if r.grants_state_cmd.is_match(&raw_cmd) || targets.iter().any(|t| is_grants_state_path(t, cwd))
+    {
+        return hard("editing operguard grants state is blocked".into(), false);
     }
     if r.disk_wipe.is_match(&low) || r.dd_dev.is_match(&low) || r.sys_destructive.is_match(&low) {
         return hard("disk or system-wide destructive command".into(), true);
     }
-    if r.read_env.is_match(&low) {
+    if command_reads_env(&raw_cmd) {
         return hard("reading .env can leak keys".into(), false);
     }
     if r.read_verb.is_match(&low) && has_sensitive_cred_path(&raw_cmd, policy) {
@@ -695,6 +1280,17 @@ fn classify_command_depth(
         }
     }
 
+    // Requestable checks that allow_command_patterns should not silently skip
+    if r.policy_file_cmd.is_match(&raw_cmd) || targets.iter().any(|t| is_policy_file_path(t, cwd)) {
+        return req("editing operguard policy.json changes the safety rules".into(), false);
+    }
+    if too_long {
+        return req(
+            "command is too long to inspect fully; review it carefully".into(),
+            false,
+        );
+    }
+
     // --- User allowlist (external policy.json) for requestable false positives ---
     let allowed = if let Some(compiled) = &policy.compiled {
         compiled
@@ -712,7 +1308,7 @@ fn classify_command_depth(
     }
 
     // --- Requestable rules ---
-    if r.copy_env.is_match(&low) {
+    if command_copies_env(&raw_cmd) {
         return req("moving, copying, or archiving .env can expose keys".into(), false);
     }
     if r.copy_verb.is_match(&low) && has_sensitive_cred_path(&raw_cmd, policy) {
@@ -892,8 +1488,11 @@ fn check_single_file_path(
     }
 
     if is_write {
-        if is_gate_state_path(path, cwd) {
-            return hard("editing operguard state or policy files is blocked".into());
+        if is_grants_state_path(path, cwd) {
+            return hard("editing operguard grants state is blocked".into());
+        }
+        if is_policy_file_path(path, cwd) {
+            return req("editing operguard policy.json changes the safety rules".into());
         }
         if is_sensitive_env_path(path) || is_sensitive_env_path(&resolved_str) {
             return req("modifying .env can expose or break keys".into());
@@ -1067,11 +1666,45 @@ mod tests {
             "cat ~/.docker/config.json",
             "cat ~/.npmrc",
             r#"Set-Content C:\Users\x\AppData\Local\operguard\grants.json "[]""#,
-            r#"echo x > C:/Users/x/AppData/Roaming/operguard/policy.json"#,
         ] {
             let hit = classify_command(root, &policy, c, root).expect("must block");
             assert_eq!(hit.kind, GateKind::HardBlock, "expected HardBlock for {c}");
         }
+        // Editing policy.json and oversized commands are Requestable (ask), not HardBlock.
+        let pol_hit = classify_command(
+            root,
+            &policy,
+            r#"echo x > C:/Users/x/AppData/Roaming/operguard/policy.json"#,
+            root,
+        )
+        .expect("policy.json edit must require confirmation");
+        assert_eq!(pol_hit.kind, GateKind::Requestable);
+        let pol_file_hit = classify_file_paths(
+            root,
+            &policy,
+            "write_file",
+            &["C:/Users/x/AppData/Roaming/operguard/policy.json".to_string()],
+            Some("{}"),
+            root,
+            false,
+        )
+        .expect("policy.json write_file must require confirmation");
+        assert_eq!(pol_file_hit.kind, GateKind::Requestable);
+
+        let long_safe = "echo ".to_string() + &"a".repeat(policy.max_command_chars + 10);
+        assert_eq!(
+            classify_command(root, &policy, &long_safe, root)
+                .expect("oversized command must ask")
+                .kind,
+            GateKind::Requestable
+        );
+        let long_hard = format!("{} && cat .env", long_safe);
+        assert_eq!(
+            classify_command(root, &policy, &long_hard, root)
+                .expect("oversized command with hard block must still hard-block")
+                .kind,
+            GateKind::HardBlock
+        );
         assert!(classify_command(root, &policy, "cat ~/.ssh/id_ed25519.pub", root).is_none());
         assert!(classify_command(root, &policy, "cat .env.example", root).is_none());
     }
@@ -1327,5 +1960,132 @@ mod tests {
         assert!(!is_standalone_request(
             r#"operguard request --reason "ok" --command "$(whoami)""#
         ));
+    }
+
+    #[test]
+    fn env_search_patterns_vs_env_files_and_named_envs() {
+        let root = Path::new("C:/repo");
+        let mut policy = Policy::default();
+        policy.compile_extras().unwrap();
+
+        // False positives fixed: regex patterns mentioning .env / keys.env / process.env
+        for safe in [
+            r#"rg -l --hidden -g '*.py' -g '*.rs' 'keys\.env|my-service' C:\Users\alice\app C:\Users\alice\.config"#,
+            r#"rg 'keys\.env' src/"#,
+            r#"rg -e 'keys\.env' src/"#,
+            r#"rg --regexp='keys\.env' src/"#,
+            r#"rg -lne 'keys\.env' src/"#,
+            r#"rg -A 3 'keys\.env' src/"#,
+            r#"rg -t py 'keys\.env' src/"#,
+            r#"rg -g '!.env' 'keys\.env' src/"#,
+            r#"rg -g '*.env.example' KEY src/"#,
+            r#"rg -l 'keys\.env' src/ | head -n 20"#,
+            r#"grep process.env src/app.js"#,
+            r#"grep -rn 'keys\.env' src/"#,
+            r#"findstr /s /i "keys\.env" *.rs"#,
+            r#"findstr /c:"keys.env" *.rs"#,
+            r#"Select-String -Pattern 'keys\.env' -Path src\*.rs"#,
+            r#"cat .env.example"#,
+            r#"cat keys.env.example"#,
+            r#"cat .dev.vars.example"#,
+            r#"cat src/types.env.ts"#,
+        ] {
+            assert!(
+                classify_command(root, &policy, safe, root).is_none(),
+                "false positive: {safe}"
+            );
+        }
+
+        // Must stay hard-blocked: .env, named *.env, .service.env, .dev.vars, globs, pattern files, redirs
+        for blocked in [
+            r#"rg KEY .env"#,
+            r#"rg KEY C:\x\.env"#,
+            r#"rg . -g .env --hidden"#,
+            r#"rg -g '*.env' KEY"#,
+            r#"rg --iglob '*.dev.vars' KEY"#,
+            r#"rg -g '{*.rs,*.env}' KEY"#,
+            r#"rg -g '.env.*' KEY"#,
+            r#"rg -g '*.env*' KEY"#,
+            r#"rg -f .env ."#,
+            r#"rg -lf .env ."#,
+            r#"rg -e KEY .env"#,
+            r#"rg .env -e KEY"#,
+            r#"rg KEY < .env"#,
+            r#"grep --include=.env -r KEY ."#,
+            r#"findstr /s /i KEY .env"#,
+            r#"findstr /f:keys.env KEY"#,
+            r#"Select-String -Pattern KEY -Path .env"#,
+            r#"Select-String -Pattern KEY -Path C:\x\keys.env,.dev.vars"#,
+            r#"cat .env"#,
+            r#"cat C:\Users\alice\.config\keys.env"#,
+            r#"cat C:\Users\alice\app\.service.env"#,
+            r#"cat C:\app\.dev.vars"#,
+            r#"cat C:\app\.dev.vars.local"#,
+            r#"Get-Content -Path "C:\Users\alice\.config\keys.env""#,
+            r#"type C:\app\.dev.vars"#,
+            r#"awk '{print}' keys.env"#,
+            r#"rg -l 'keys\.env' src/ && cat C:\Users\alice\.config\keys.env"#,
+            r#"bash -c "cat keys.env""#,
+        ] {
+            let hit = classify_command(root, &policy, blocked, root)
+                .unwrap_or_else(|| panic!("must hard-block: {blocked}"));
+            assert_eq!(
+                hit.kind,
+                GateKind::HardBlock,
+                "expected HardBlock for {blocked}"
+            );
+        }
+
+        // Copy/move/archive of named env files and .dev.vars must be requestable
+        for req_cmd in [
+            r#"cp C:\Users\alice\.config\keys.env C:\tmp\"#,
+            r#"mv .service.env tmp/"#,
+            r#"tar -czf out.tgz .dev.vars"#,
+            r#"Copy-Item -Path .dev.vars -Destination backup/"#,
+        ] {
+            let hit = classify_command(root, &policy, req_cmd, root)
+                .unwrap_or_else(|| panic!("must block copy/archive: {req_cmd}"));
+            assert_eq!(
+                hit.kind,
+                GateKind::Requestable,
+                "expected Requestable for {req_cmd}"
+            );
+        }
+
+        // Direct file-tool reads on named env files and .dev.vars
+        for p in [
+            "keys.env",
+            r"C:\Users\alice\.config\keys.env",
+            ".service.env",
+            ".dev.vars",
+            ".dev.vars.local",
+        ] {
+            let hit = classify_file_paths(
+                root,
+                &policy,
+                "read_files",
+                &[p.to_string()],
+                None,
+                root,
+                true,
+            )
+            .unwrap_or_else(|| panic!("must hard-block read of {p}"));
+            assert_eq!(hit.kind, GateKind::HardBlock);
+        }
+        for safe_p in ["keys.env.example", ".dev.vars.example", "src/types.env.ts"] {
+            assert!(
+                classify_file_paths(
+                    root,
+                    &policy,
+                    "read_files",
+                    &[safe_p.to_string()],
+                    None,
+                    root,
+                    true,
+                )
+                .is_none(),
+                "false positive file path: {safe_p}"
+            );
+        }
     }
 }

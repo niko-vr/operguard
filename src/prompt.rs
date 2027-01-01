@@ -473,7 +473,7 @@ mod win {
                             wide("Buttons unlock in 1 s  ·  Esc = No")
                         } else {
                             let rem = st.timeout.saturating_sub(elapsed).as_secs();
-                            wide(&format!("Auto-deny in {rem} s  ·  Enter / Esc = No"))
+                            wide(&format!("Times out in {rem} s  ·  Enter / Esc = No"))
                         };
                         SetWindowTextW(st.hwnd_timer_lbl, txt.as_ptr());
                         return 0;
@@ -726,7 +726,7 @@ mod win {
                 font_btn,
             );
             draw_text(
-                &format!("Auto-deny in {} s  ·  Enter / Esc = No", info.timeout_secs.clamp(10, 600)),
+                &format!("Times out in {} s  ·  Enter / Esc = No", info.timeout_secs.clamp(10, 600)),
                 RECT { left: pad, top: oy + s(304), right: pad + inner_w, bottom: oy + s(322) },
                 FG_MUTED,
                 font_small,

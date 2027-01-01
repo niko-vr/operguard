@@ -635,24 +635,35 @@ pub fn consume_file_grants(resolved_paths: &[PathBuf]) -> bool {
     true
 }
 
-/// True for OperGuard's own state files (`grants.json` and `policy.json`) so agents cannot forge
-/// approvals or weaken their own policy.
-pub fn is_gate_state_path(raw: &str, cwd: &Path) -> bool {
+/// True for OperGuard's internal grant state (`grants.json` / `grants.json.tmp`) so agents cannot
+/// forge single-use approvals.
+pub fn is_grants_state_path(raw: &str, cwd: &Path) -> bool {
     let resolved = resolve_path(cwd, raw);
     let norm = resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     let raw_norm = raw.replace('\\', "/").to_ascii_lowercase();
-    for needle in [
-        "/operguard/grants.json",
-        "/operguard/grants.json.tmp",
-        "/operguard/policy.json",
-    ] {
+    for needle in ["/operguard/grants.json", "/operguard/grants.json.tmp"] {
         if norm.ends_with(needle) || raw_norm.ends_with(needle) {
             return true;
         }
     }
     let gp = grants_path().to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    let cp = default_config_path().to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    norm == gp || norm == cp
+    norm == gp
+}
+
+/// True for OperGuard's user policy file (`policy.json`), which asks for owner confirmation
+/// instead of being hard-blocked so rules can still be edited via `operguard request`.
+pub fn is_policy_file_path(raw: &str, cwd: &Path) -> bool {
+    let resolved = resolve_path(cwd, raw);
+    let norm = resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let raw_norm = raw.replace('\\', "/").to_ascii_lowercase();
+    if norm.ends_with("/operguard/policy.json") || raw_norm.ends_with("/operguard/policy.json") {
+        return true;
+    }
+    let cp = default_config_path()
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm == cp
 }
 
 fn expand_env_vars(raw: &str) -> String {
@@ -926,14 +937,35 @@ pub fn load_env_values_from_text(text: &str) -> Vec<String> {
 }
 
 pub fn load_env_values(root: &Path) -> Vec<String> {
-    let env_file = root.join(".env");
-    if !env_file.is_file() {
-        return Vec::new();
+    load_env_values_from_files(&[
+        root.join(".env"),
+        user_home().join(".secrets").join(".env"),
+    ])
+}
+
+fn load_env_values_from_files(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| fs::read(f).ok())
+        .flat_map(|bytes| load_env_values_from_text(&String::from_utf8_lossy(&bytes)))
+        .collect()
+}
+
+#[cfg(test)]
+mod env_file_tests {
+    use super::*;
+
+    #[test]
+    fn values_come_from_every_env_file_that_exists() {
+        let dir = std::env::temp_dir().join(format!("operguard-env-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.env"), dir.join("b.env"));
+        fs::write(&a, "A_KEY=aaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+        fs::write(&b, "B_KEY=bbbbbbbbbbbbbbbbbbbbbbbb\n").unwrap();
+        let vals = load_env_values_from_files(&[a, dir.join("missing.env"), b]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(vals, ["a".repeat(24), "b".repeat(24)]);
     }
-    let Ok(bytes) = fs::read(env_file) else {
-        return Vec::new();
-    };
-    load_env_values_from_text(&String::from_utf8_lossy(&bytes))
 }
 
 pub fn secret_hits(text: &str, env_values: &[String], policy: &Policy) -> Vec<String> {

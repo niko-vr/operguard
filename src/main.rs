@@ -53,7 +53,7 @@ enum SubCmd {
         /// Working directory (defaults to current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Dialog auto-deny timeout in seconds (10..=600; defaults to policy dialog_timeout_secs)
+        /// Dialog timeout in seconds (10..=600; exits 124 on timeout; defaults to policy dialog_timeout_secs)
         #[arg(long)]
         timeout_secs: Option<u64>,
         /// Shell used to run the approved command (auto, pwsh, cmd, or bash)
@@ -291,7 +291,7 @@ fn run_hook(args: &Args) -> u8 {
     let low_tool = tool.to_ascii_lowercase();
     let is_shell_tool = low_tool.is_empty() || policy.is_shell_tool(&low_tool);
     let is_file_tool = policy.is_write_tool(&low_tool) || policy.is_read_tool(&low_tool);
-    let enforce_boundary = mode == Mode::Freebuff || policy.enforce_write_boundary;
+    let enforce_boundary = policy.enforce_write_boundary;
     let env_values = load_env_values(&root);
 
     let (hit, shell_hint, file_hint, granted) = if let Some(cmd) =
@@ -555,10 +555,11 @@ fn run_request(
                         Some(&policy),
                     );
                     eprintln!(
-                        "OPERGUARD TIMEOUT: No response within {timeout_secs}s; treated as \"No\". \
-                         Do not retry or work around the gate."
+                        "OPERGUARD TIMEOUT: no response within {timeout_secs}s (not a rejection — \
+                         the owner did not answer). Nothing was executed. You may ask again when \
+                         they are back; do not work around the gate."
                     );
-                    2
+                    124
                 }
                 prompt::Decision::Deny => {
                     log_event(
@@ -570,7 +571,7 @@ fn run_request(
                         Some(&policy),
                     );
                     eprintln!(
-                        "OPERGUARD DENIED: the owner clicked \"No\" (or closed the dialog). \
+                        "OPERGUARD DENIED: the owner rejected this request (\"No\", Esc, or closed the dialog). \
                          Do not retry or work around the gate."
                     );
                     2
@@ -662,10 +663,11 @@ fn run_request(
                         Some(&policy),
                     );
                     eprintln!(
-                        "OPERGUARD TIMEOUT: No response within {timeout_secs}s; treated as \"No\". \
-                         Do not retry or work around the gate."
+                        "OPERGUARD TIMEOUT: no response within {timeout_secs}s (not a rejection — \
+                         the owner did not answer). No write grant was created. You may ask again \
+                         when they are back; do not work around the gate."
                     );
-                    2
+                    124
                 }
                 prompt::Decision::Deny => {
                     log_event(
@@ -677,7 +679,7 @@ fn run_request(
                         Some(&policy),
                     );
                     eprintln!(
-                        "OPERGUARD DENIED: the owner clicked \"No\" (or closed the dialog). \
+                        "OPERGUARD DENIED: the owner rejected this request (\"No\", Esc, or closed the dialog). \
                          Do not retry or work around the gate."
                     );
                     2

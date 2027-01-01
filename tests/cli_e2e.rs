@@ -38,7 +38,13 @@ fn cli_end_to_end_fail_closed_redaction_and_grants() {
     let isolated_policy = base.join("empty-policy.json");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&local).unwrap();
-    std::fs::write(&isolated_policy, r#"{"external_temp_roots":[]}"#).unwrap();
+    std::fs::write(
+        &isolated_policy,
+        r#"{"enforce_write_boundary":true,"external_temp_roots":[]}"#,
+    )
+    .unwrap();
+    let default_policy = base.join("default-policy.json");
+    std::fs::write(&default_policy, r#"{"external_temp_roots":[]}"#).unwrap();
 
     let root_s = root.to_string_lossy().into_owned();
     let pol_s = isolated_policy.to_string_lossy().into_owned();
@@ -53,7 +59,21 @@ fn cli_end_to_end_fail_closed_redaction_and_grants() {
     assert_eq!(code, 2);
     assert!(stderr.contains("invalid hook payload JSON"));
 
-    // 2) Write outside workspace suggests --path (NOT --command and NOT trash hint).
+    // 2a) With default enforce_write_boundary=false, --freebuff allows writes outside workspace.
+    let def_s = default_policy.to_string_lossy().into_owned();
+    let outside_payload = json!({
+        "tool_name": "write_file",
+        "tool_input": { "path": out_s, "content": "hi" }
+    })
+    .to_string();
+    let (code_free, _, _) = run_bin(
+        &["--freebuff", "--root", &root_s, "--policy", &def_s],
+        &outside_payload,
+        &local,
+    );
+    assert_eq!(code_free, 0);
+
+    // 2b) With enforce_write_boundary=true, write outside workspace suggests --path (NOT --command and NOT trash hint).
     let payload = json!({
         "tool_name": "write_file",
         "tool_input": { "path": out_s, "content": "hi" }

@@ -71,8 +71,10 @@ operguard doctor
 ```
 
 - **Command approval:** runs that exact approved command once in-memory (no chaining). `--shell bash` on Windows prefers Git Bash over WSL `System32\bash.exe`.
+- **Distinct exit codes on `request`:** `0` / command exit code when approved, `2` when explicitly rejected (`No`, `Esc`, closed dialog) or `Explain`, and **`124`** on timeout (owner did not respond — not treated as a rejection).
 - **File approval (`--path`):** writes a single-use, 120-second grant to `%LOCALAPPDATA%\operguard\grants.json` (hard-blocked from agent edits) so the next `write_file`/`edit` to that exact canonical file passes once.
-- **Hard blocks** (`.env` reads, SSH/cloud creds, env dumps, disk wipes, and edits to `operguard/grants.json` or `operguard/policy.json`) can never be overridden.
+- **Hard blocks** (`.env` / `keys.env` / `.dev.vars` reads, SSH/cloud creds, env dumps, disk wipes, and edits to `operguard/grants.json`) can never be overridden. Edits to `operguard/policy.json` and oversized commands ask via `operguard request`.
+- **Write boundary:** `--freebuff` respects `enforce_write_boundary` in `policy.json` (`false` by default) instead of forcing workspace-only writes.
 - **Fail-closed:** malformed stdin JSON and invalid regexes return `exit 2`.
 - **Logs:** secrets and `.env` values are redacted, targets clipped to 260 chars, rotated at 2 MB (`hooks.log` → `hooks.log.1`) in `%LOCALAPPDATA%\operguard\hooks.log` on Windows or `~/.local/share/operguard/hooks.log` elsewhere.
 - **Delete hints:** `trash_hint` is shown only on delete blocks, never on force-push, secret, or outside-workspace blocks.
@@ -86,7 +88,7 @@ Every field is optional — omitted fields inherit the built-in defaults, and al
 | Field | Purpose |
 |---|---|
 | `trash_hint` | Suggested Recycle Bin command shown on delete blocks only |
-| `dialog_timeout_secs` | Default `request` auto-deny timeout (`10..=600`) |
+| `dialog_timeout_secs` | Default `request` timeout in seconds (`10..=600`, exits `124` on timeout) |
 | `extra_protected_prefixes` | Relative paths/prefixes (or `*.db`) requiring confirmation on write |
 | `extra_secret_sinks` | Glob patterns allowed to hold secret-looking content |
 | `extra_cred_paths` | Regexes for credential files hard-blocked on read / confirmable on copy |
