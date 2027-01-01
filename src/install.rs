@@ -20,14 +20,20 @@ pub fn default_install_path() -> PathBuf {
 
 pub fn run_install(prefix: Option<&Path>, dry_run: bool) -> Result<()> {
     let src = env::current_exe().context("failed to resolve current executable")?;
+    let bin_name = if cfg!(windows) {
+        "operguard.exe"
+    } else {
+        "operguard"
+    };
     let dest = prefix
         .map(|p| {
-            if p.is_dir() || p.extension().is_none() {
-                p.join(if cfg!(windows) {
-                    "operguard.exe"
-                } else {
-                    "operguard"
-                })
+            let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let names_binary = file_name.eq_ignore_ascii_case("operguard")
+                || file_name.eq_ignore_ascii_case("operguard.exe");
+            if names_binary && !p.is_dir() {
+                p.to_path_buf()
+            } else if p.is_dir() || p.extension().is_none() {
+                p.join(bin_name)
             } else {
                 p.to_path_buf()
             }

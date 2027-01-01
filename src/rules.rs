@@ -1009,24 +1009,71 @@ fn is_recursive_flag(token: &str) -> bool {
         && t[1..].chars().all(|c| "rfvdi".contains(c))
 }
 
-fn is_disposable(policy: &Policy, cwd: &Path, raw: &str) -> bool {
-    let text = if raw.contains('$') || raw.contains('%') {
-        raw.to_string()
-    } else {
-        let resolved = resolve_path(cwd, &raw.replace('\\', "/"));
-        if resolved == cwd {
+fn path_has_disposable_part(policy: &Policy, text: &str) -> bool {
+    text.replace('\\', "/").split('/').any(|part| {
+        if part.is_empty() || part == "." || part == ".." {
             return false;
         }
-        resolved
-            .strip_prefix(cwd)
-            .unwrap_or(&resolved)
-            .to_string_lossy()
-            .into_owned()
-    };
-    text.replace('\\', "/").split('/').any(|part| {
         let low = part.to_ascii_lowercase();
+        // Drive letters such as `C:` are not directory names.
+        if low.len() == 2 && low.as_bytes()[1] == b':' {
+            return false;
+        }
         policy.is_disposable_dir(&low) || low.ends_with(":temp") || low == "%temp%"
     })
+}
+
+/// Relative path of `resolved` under `cwd`, after both sides use the same spelling.
+/// Windows `Path::strip_prefix` is case-sensitive, and `resolve_path` canonicalizes,
+/// so a workspace under the OS temp dir (`...\Temp\...` or `/tmp/...`) must not be
+/// compared against an uncanonicalized cwd.
+fn relative_under_cwd(resolved: &Path, cwd: &Path) -> Option<PathBuf> {
+    let cwd_resolved = resolve_path(cwd, ".");
+    if let Ok(rel) = resolved.strip_prefix(&cwd_resolved) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(rel) = resolved.strip_prefix(cwd) {
+        return Some(rel.to_path_buf());
+    }
+    let resolved_s = resolved.to_string_lossy().replace('\\', "/");
+    let cwd_s = cwd_resolved.to_string_lossy().replace('\\', "/");
+    let resolved_cmp = if cfg!(windows) {
+        resolved_s.to_ascii_lowercase()
+    } else {
+        resolved_s.clone()
+    };
+    let cwd_cmp = if cfg!(windows) {
+        cwd_s.to_ascii_lowercase()
+    } else {
+        cwd_s
+    };
+    let cwd_trim = cwd_cmp.trim_end_matches('/');
+    let rest = resolved_cmp.strip_prefix(cwd_trim)?;
+    if rest.is_empty() {
+        return Some(PathBuf::new());
+    }
+    let rest = rest.strip_prefix('/')?;
+    Some(PathBuf::from(rest))
+}
+
+fn is_disposable(policy: &Policy, cwd: &Path, raw: &str) -> bool {
+    if raw.contains('$') || raw.contains('%') {
+        return path_has_disposable_part(policy, raw);
+    }
+    let resolved = resolve_path(cwd, &raw.replace('\\', "/"));
+    let cwd_resolved = resolve_path(cwd, ".");
+    if resolved == cwd || resolved == cwd_resolved {
+        return false;
+    }
+    if let Some(rel) = relative_under_cwd(&resolved, cwd) {
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        return path_has_disposable_part(policy, &rel.to_string_lossy());
+    }
+    // Target is outside cwd. Judge the named path, not OS temp parents that
+    // appeared only because cwd and the resolved path used different spellings.
+    path_has_disposable_part(policy, raw)
 }
 
 fn check_recursive_delete(policy: &Policy, command: &str, cwd: &Path) -> Option<String> {
@@ -1742,6 +1789,23 @@ mod tests {
         }
         assert!(classify_command(root, &policy, "rm -rf src", root).unwrap().is_delete);
         assert!(!classify_command(root, &policy, "git push --force origin main", root).unwrap().is_delete);
+
+        // A workspace under the OS temp dir must still ask before `rm -rf src`.
+        // The temp root itself is named Temp, tmp, or T; that must not make `src` disposable.
+        let temp_base = std::env::temp_dir().join(format!(
+            "operguard-disp-{}",
+            std::process::id()
+        ));
+        let temp_root = temp_base.join("ws");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let temp_hit = classify_command(&temp_root, &policy, "rm -rf src", &temp_root)
+            .expect("rm -rf src under the OS temp dir must still ask");
+        assert_eq!(temp_hit.kind, GateKind::Requestable);
+        assert!(
+            classify_command(&temp_root, &policy, "rm -rf tmp/cache", &temp_root).is_none(),
+            "rm -rf tmp/cache stays disposable"
+        );
+        let _ = std::fs::remove_dir_all(&temp_base);
 
         for safe in [
             "git status",

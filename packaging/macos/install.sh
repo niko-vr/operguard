@@ -20,7 +20,7 @@ if [[ ! -x "$BIN" ]]; then
   echo "operguard binary not found" >&2
   exit 1
 fi
-"$BIN" install --prefix "$HOME/.local/bin/operguard"
+"$BIN" install --prefix "$HOME/.local/bin"
 echo
 echo "Installed. Open a new shell, then run: operguard doctor"
 echo "If macOS blocks the unsigned app, right-click OperGuard.app and choose Open once."
