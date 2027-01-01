@@ -1163,10 +1163,8 @@ pub fn is_standalone_request(command: &str) -> bool {
     if tokens.len() < 2 {
         return false;
     }
-    let exe = Path::new(&tokens[0])
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&tokens[0]);
+    let exe = tokens[0].replace('\\', "/");
+    let exe = exe.rsplit('/').next().unwrap_or(&exe);
     (exe.eq_ignore_ascii_case("operguard") || exe.eq_ignore_ascii_case("operguard.exe"))
         && tokens[1] == "request"
 }
@@ -1818,12 +1816,17 @@ mod tests {
         let safe_paths = vec!["README.md".to_string(), ".env.example".to_string()];
         assert!(classify_file_paths(root, &policy, "read_files", &safe_paths, None, root, true).is_none());
 
+        let outside = if cfg!(windows) {
+            "C:/outside/x.txt"
+        } else {
+            "/outside/x.txt"
+        };
         assert_eq!(
             classify_file_paths(
                 root,
                 &policy,
                 "write_file",
-                &["C:/outside/x.txt".to_string()],
+                &[outside.to_string()],
                 Some("hi"),
                 root,
                 true
@@ -1846,7 +1849,11 @@ mod tests {
             .kind,
             GateKind::HardBlock
         );
-        let patch = "*** Update File: C:/outside/evil.txt\n+hello\n";
+        let patch = if cfg!(windows) {
+            "*** Update File: C:/outside/evil.txt\n+hello\n"
+        } else {
+            "*** Update File: /outside/evil.txt\n+hello\n"
+        };
         assert_eq!(
             classify_file_paths(root, &policy, "apply_patch", &[], Some(patch), root, true)
                 .unwrap()

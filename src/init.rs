@@ -188,7 +188,15 @@ pub fn init_cursor(root: &Path, bin: Option<&Path>, settings_path: Option<&Path>
         json!({ "version": 1, "hooks": {} })
     };
 
-    let cmd = format!("& '{}' --cursor --root '{}'", exe.display(), root.display());
+    let cmd = if cfg!(windows) {
+        format!("& '{}' --cursor --root '{}'", exe.display(), root.display())
+    } else {
+        format!(
+            "\"{}\" --cursor --root \"{}\"",
+            exe.display(),
+            root.display()
+        )
+    };
     let entry = json!({ "command": cmd, "timeout": 10 });
 
     let obj = cfg

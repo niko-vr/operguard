@@ -1,9 +1,14 @@
-//! Native Windows confirmation dialog for `operguard request` (No / Explain / Allow once).
-//! Soft matte dark theme with Per-Monitor DPI v2, DWM dark caption bar, rounded corners,
-//! borderless command card, owner-drawn flat rounded buttons, and 1-second click guard.
-//! Includes an offscreen GDI BMP preview mode (`--preview-bmp`) that never shows a window.
+//! Native confirmation dialog for `operguard request` (No / Explain / Allow once).
+//! Windows uses a Win32 dialog. Linux and macOS use a native GUI window with the same
+//! buttons, 1-second click guard, default No, and timeout. Platform fallbacks: osascript
+//! on macOS, zenity/kdialog on Linux. Includes an offscreen GDI BMP preview mode
+//! (`--preview-bmp`) on Windows that never shows a window.
 
 use std::path::Path;
+
+#[cfg(not(windows))]
+#[path = "prompt_unix.rs"]
+mod prompt_unix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -33,13 +38,13 @@ fn format_risk_title(raw: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn ask_owner(_info: &PromptInfo<'_>) -> Decision {
-    Decision::Deny
+pub fn ask_owner(info: &PromptInfo<'_>) -> Decision {
+    prompt_unix::ask_owner_unix(info)
 }
 
 #[cfg(not(windows))]
-pub fn render_preview_bmp(_info: &PromptInfo<'_>, _out: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("BMP preview rendering is supported on Windows only")
+pub fn render_preview_bmp(info: &PromptInfo<'_>, out: &Path) -> anyhow::Result<()> {
+    prompt_unix::render_preview_bmp_unix(info, out)
 }
 
 #[cfg(windows)]
