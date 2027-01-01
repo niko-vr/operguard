@@ -1,24 +1,30 @@
 use crate::policy::{
-    Policy, RIGHT_NULL, destination_allows_secret, is_allowed_write_path, load_env_values,
-    paths_from_patch, relative_display, resolve_path, secret_hits,
+    Policy, RIGHT_NULL, destination_allows_secret, is_allowed_write_path, is_gate_state_path,
+    load_env_values, paths_from_patch, relative_display, resolve_path, secret_hits,
 };
 use regex::Regex;
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateKind {
-    /// Never offer an Allow button (secrets, .env reads, SSH/cloud key reads, env dumps, disk wipes).
+    /// Never offer an Allow button (secrets, .env reads, SSH/cloud key reads, env dumps, disk wipes, gate tampering).
     HardBlock,
     /// May be escalated via `operguard request` (native No / Explain / Allow once dialog).
     Requestable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind<'a> {
+    Command { shell_hint: Option<&'a str> },
+    FileWrite { path: &'a str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateHit {
     pub kind: GateKind,
     pub reason: String,
+    pub is_delete: bool,
 }
 
 struct RuleRegexes {
@@ -60,13 +66,12 @@ struct RuleRegexes {
     git_gc: Regex,
     gh_danger: Regex,
     cred_path: Regex,
+    gate_state_cmd: Regex,
     read_verb: Regex,
     copy_verb: Regex,
     env_path: Regex,
     git_prefix: Regex,
     nested_shell: Regex,
-    adr_name: Regex,
-    adr_status: Regex,
 }
 
 fn rx() -> &'static RuleRegexes {
@@ -152,6 +157,10 @@ fn rx() -> &'static RuleRegexes {
             r#"(?i)(?:\.ssh[\\/]+(?:id_(?:rsa|ed25519|ecdsa|dsa)|authorized_keys|[^\\/\s"']+\.(?:pem|ppk))|\.aws[\\/]+credentials|\.kube[\\/]+config|\.config[\\/]+gcloud[\\/]+(?:credentials\.db|application_default_credentials\.json|access_tokens\.db)|\.azure[\\/]+(?:accesstokens\.json|msal_token_cache|azureprofile\.json)|\.docker[\\/]+config\.json|(?:^|[\\/\s"'])(?:\.netrc|_netrc|\.npmrc|\.pypirc|\.git-credentials)|gh[\\/]+hosts\.yml)(?:[^a-z0-9_.-]|$)"#,
         )
         .unwrap(),
+        gate_state_cmd: Regex::new(
+            r#"(?i)\b(?:cp|copy|xcopy|mv|move|rm|del|erase|remove-item|ri|tee|set-content|add-content|out-file|echo|printf)\b[^;&|\n]*operguard[\\/]+(?:grants\.json|grants\.json\.tmp|policy\.json)"#,
+        )
+        .unwrap(),
         read_verb: Regex::new(
             r"\b(?:cat|type|get-content|gc|less|more|head|tail|strings|grep|rg|findstr|select-string|awk|sed|perl)\b",
         )
@@ -169,14 +178,35 @@ fn rx() -> &'static RuleRegexes {
             r#"(?i)\b(?:(?:ba|z|da)?sh(?:\.exe)?\s+(?:-[a-z]*c)\s+|(?:pwsh|powershell)(?:\.exe)?\s+(?:-[a-z0-9_.-]+(?:\s+[^;&|\s-]+)?\s+)*-(?:c|command)\s+|cmd(?:\.exe)?\s+/[ck]\s+)("((?:[^"\\]|\\.)*)"|'([^']*)'|([^;&|\n]+))"#,
         )
         .unwrap(),
-        adr_name: Regex::new(r"^\d{4}-.+\.md$").unwrap(),
-        adr_status: Regex::new(r"(?im)^\s*(?:-\s*)?status:\s*(?:accepted|superseded)\b").unwrap(),
     })
 }
 
 fn short_flag_has(args: &str, ch: char) -> bool {
     args.split_whitespace()
         .any(|tok| tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains(ch))
+}
+
+/// Remove cmd.exe caret escapes like `r^m -rf` or `g^it push` when preceded/followed by word/flag chars.
+fn strip_cmd_carets(input: &str) -> String {
+    if !input.contains('^') {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '^' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next.is_ascii_alphanumeric() || matches!(next, '-' | '_' | '.') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn shlex_split_non_posix(input: &str) -> Result<Vec<String>, &'static str> {
@@ -264,10 +294,14 @@ pub fn has_sensitive_cred_path(text: &str, policy: &Policy) -> bool {
     if rx().cred_path.is_match(text) {
         return true;
     }
-    policy
-        .extra_cred_paths
-        .iter()
-        .any(|pat| Regex::new(pat).is_ok_and(|re| re.is_match(text)))
+    if let Some(compiled) = &policy.compiled {
+        compiled.cred_paths.iter().any(|re| re.is_match(text))
+    } else {
+        policy
+            .extra_cred_paths
+            .iter()
+            .any(|pat| Regex::new(pat).is_ok_and(|re| re.is_match(text)))
+    }
 }
 
 fn normalize_git_invocations(command: &str) -> String {
@@ -561,7 +595,24 @@ pub fn classify_command_with_passthrough(
 }
 
 pub fn classify_command(root: &Path, policy: &Policy, command: &str, cwd: &Path) -> Option<GateHit> {
-    classify_command_depth(root, policy, command, cwd, 0)
+    let hit = classify_command_depth(root, policy, command, cwd, 0);
+    if hit.is_some() {
+        return hit;
+    }
+    if command.contains('^') {
+        let stripped = strip_cmd_carets(command);
+        if stripped != command {
+            return classify_command_depth(root, policy, &stripped, cwd, 0);
+        }
+    }
+    None
+}
+
+fn match_extra_rules(rules: &[(Regex, String)], raw: &str, low: &str) -> Option<String> {
+    rules
+        .iter()
+        .find(|(re, _)| re.is_match(raw) || re.is_match(low))
+        .map(|(_, reason)| reason.clone())
 }
 
 fn classify_command_depth(
@@ -571,21 +622,26 @@ fn classify_command_depth(
     cwd: &Path,
     depth: u8,
 ) -> Option<GateHit> {
-    let hard = |reason: String| {
+    let hard = |reason: String, is_delete: bool| {
         Some(GateHit {
             kind: GateKind::HardBlock,
             reason,
+            is_delete,
         })
     };
-    let req = |reason: String| {
+    let req = |reason: String, is_delete: bool| {
         Some(GateHit {
             kind: GateKind::Requestable,
             reason,
+            is_delete,
         })
     };
 
     if command.len() > policy.max_command_chars {
-        return hard("command is too long to inspect safely; split it into smaller steps".into());
+        return hard(
+            "command is too long to inspect safely; split it into smaller steps".into(),
+            false,
+        );
     }
 
     let raw_cmd = command.replace('\r', " ").replace('\n', " ; ");
@@ -594,14 +650,18 @@ fn classify_command_depth(
     let r = rx();
 
     // --- Hard blocks first (never overridable by allow_command_patterns) ---
+    let targets = shell_write_targets(&raw_cmd);
+    if r.gate_state_cmd.is_match(&raw_cmd) || targets.iter().any(|t| is_gate_state_path(t, cwd)) {
+        return hard("editing operguard state or policy files is blocked".into(), false);
+    }
     if r.disk_wipe.is_match(&low) || r.dd_dev.is_match(&low) || r.sys_destructive.is_match(&low) {
-        return hard("disk or system-wide destructive command".into());
+        return hard("disk or system-wide destructive command".into(), true);
     }
     if r.read_env.is_match(&low) {
-        return hard("reading .env can leak keys".into());
+        return hard("reading .env can leak keys".into(), false);
     }
     if r.read_verb.is_match(&low) && has_sensitive_cred_path(&raw_cmd, policy) {
-        return hard("reading SSH keys or cloud credentials can leak secrets".into());
+        return hard("reading SSH keys or cloud credentials can leak secrets".into(), false);
     }
     if r.bare_env.is_match(&low)
         || r.ps_env_secret.is_match(&low)
@@ -609,11 +669,18 @@ fn classify_command_depth(
         || r.printenv.is_match(&low)
         || r.env_listing.is_match(&low)
     {
-        return hard("this can print secrets from the environment".into());
+        return hard("this can print secrets from the environment".into(), false);
     }
-    for rule in &policy.extra_hard_blocks {
-        if Regex::new(&rule.pattern).is_ok_and(|re| re.is_match(&raw_cmd) || re.is_match(&low)) {
-            return hard(rule.reason.clone());
+    if let Some(compiled) = &policy.compiled {
+        if let Some(reason) = match_extra_rules(&compiled.hard_blocks, &raw_cmd, &low) {
+            return hard(reason, false);
+        }
+    } else {
+        for rule in &policy.extra_hard_blocks {
+            if Regex::new(&rule.pattern).is_ok_and(|re| re.is_match(&raw_cmd) || re.is_match(&low))
+            {
+                return hard(rule.reason.clone(), false);
+            }
         }
     }
 
@@ -629,65 +696,74 @@ fn classify_command_depth(
     }
 
     // --- User allowlist (external policy.json) for requestable false positives ---
-    if policy
-        .allow_command_patterns
-        .iter()
-        .any(|pat| Regex::new(pat).is_ok_and(|re| re.is_match(&raw_cmd) || re.is_match(&cmd)))
-    {
+    let allowed = if let Some(compiled) = &policy.compiled {
+        compiled
+            .allow_command_patterns
+            .iter()
+            .any(|re| re.is_match(&raw_cmd) || re.is_match(&cmd))
+    } else {
+        policy
+            .allow_command_patterns
+            .iter()
+            .any(|pat| Regex::new(pat).is_ok_and(|re| re.is_match(&raw_cmd) || re.is_match(&cmd)))
+    };
+    if allowed {
         return None;
     }
 
     // --- Requestable rules ---
     if r.copy_env.is_match(&low) {
-        return req("moving, copying, or archiving .env can expose keys".into());
+        return req("moving, copying, or archiving .env can expose keys".into(), false);
     }
     if r.copy_verb.is_match(&low) && has_sensitive_cred_path(&raw_cmd, policy) {
-        return req("moving, copying, or modifying SSH keys or cloud credentials".into());
+        return req("moving, copying, or modifying SSH keys or cloud credentials".into(), false);
     }
-    let targets = shell_write_targets(&raw_cmd);
     let outside_sink = targets.iter().any(|t| {
         !destination_allows_secret(root, policy, &resolve_path(cwd, t).to_string_lossy())
     });
     if outside_sink {
         let hits = secret_hits(&raw_cmd, &load_env_values(root), policy);
         if !hits.is_empty() {
-            return req(format!(
-                "secret-looking content written to a tracked path ({})",
-                hits.join(", ")
-            ));
+            return req(
+                format!(
+                    "secret-looking content written to a tracked path ({})",
+                    hits.join(", ")
+                ),
+                false,
+            );
         }
     }
 
     if r.curl_pipe.is_match(&low) || r.iwr_pipe.is_match(&low) {
-        return req("piping a downloaded script directly into a shell".into());
+        return req("piping a downloaded script directly into a shell".into(), false);
     }
     if r.ps_enc.is_match(&low) {
-        return req("encoded PowerShell command hides what executes".into());
+        return req("encoded PowerShell command hides what executes".into(), false);
     }
     if let Some(reason) = check_recursive_delete(policy, &raw_cmd, cwd) {
-        return req(reason);
+        return req(reason, true);
     }
     if r.pipe_del.is_match(&low) {
-        return req("pipeline delete hides the exact targets".into());
+        return req("pipeline delete hides the exact targets".into(), true);
     }
     if r.py_del.is_match(&low) {
-        return req("inline Python script deletes files".into());
+        return req("inline Python script deletes files".into(), true);
     }
     if r.node_del.is_match(&low) {
-        return req("inline Node script deletes files".into());
+        return req("inline Node script deletes files".into(), true);
     }
     if r.find_del.is_match(&low) || r.xargs_rm.is_match(&low) {
-        return req("bulk delete through find or xargs".into());
+        return req("bulk delete through find or xargs".into(), true);
     }
     if r.rsync_del.is_match(&low) {
-        return req("rsync --delete removes files at the destination".into());
+        return req("rsync --delete removes files at the destination".into(), true);
     }
     if r.git_reset.is_match(&low)
         || r.discard_all
             .captures_iter(&low)
             .any(|c| !c[1].contains("--staged"))
     {
-        return req("this discards uncommitted work; commit it first".into());
+        return req("this discards uncommitted work; commit it first".into(), false);
     }
     for c in r.git_restore.captures_iter(&low) {
         let args = c[1].trim();
@@ -701,7 +777,7 @@ fn classify_command_depth(
             .split_whitespace()
             .any(|t| t == "--worktree" || t == "-W");
         if !has_staged || has_worktree {
-            return req("git restore discards uncommitted changes in files".into());
+            return req("git restore discards uncommitted changes in files".into(), false);
         }
     }
     for c in r.git_branch.captures_iter(&cmd) {
@@ -716,12 +792,12 @@ fn classify_command_depth(
         }) || (toks.iter().any(|t| *t == "-d" || *t == "--delete")
             && toks.iter().any(|t| *t == "-f" || *t == "--force"));
         if has_del_force {
-            return req("git branch -D force-deletes a branch".into());
+            return req("git branch -D force-deletes a branch".into(), false);
         }
     }
     for c in r.git_clean.captures_iter(&low) {
         if (short_flag_has(&c[1], 'f') || c[1].contains("--force")) && !short_flag_has(&c[1], 'n') {
-            return req("git clean -f deletes untracked files".into());
+            return req("git clean -f deletes untracked files".into(), true);
         }
     }
     for c in r.git_push.captures_iter(&low) {
@@ -740,7 +816,7 @@ fn classify_command_depth(
                 || (t.len() > 1 && (t.starts_with(':') || t.starts_with('+')))
         });
         if bad {
-            return req("this push removes history or a branch on the remote".into());
+            return req("this push removes history or a branch on the remote".into(), false);
         }
     }
     let drops_stash = r
@@ -752,14 +828,21 @@ fn classify_command_depth(
         || r.git_reflog_expire.is_match(&low)
         || r.git_gc.is_match(&low)
     {
-        return req("this destroys git recovery data".into());
+        return req("this destroys git recovery data".into(), false);
     }
     if r.gh_danger.is_match(&low) {
-        return req("deleting a repository or making it public needs owner approval".into());
+        return req("deleting a repository or making it public needs owner approval".into(), false);
     }
-    for rule in &policy.extra_requestables {
-        if Regex::new(&rule.pattern).is_ok_and(|re| re.is_match(&raw_cmd) || re.is_match(&low)) {
-            return req(rule.reason.clone());
+    if let Some(compiled) = &policy.compiled {
+        if let Some(reason) = match_extra_rules(&compiled.requestables, &raw_cmd, &low) {
+            return req(reason, false);
+        }
+    } else {
+        for rule in &policy.extra_requestables {
+            if Regex::new(&rule.pattern).is_ok_and(|re| re.is_match(&raw_cmd) || re.is_match(&low))
+            {
+                return req(rule.reason.clone(), false);
+            }
         }
     }
 
@@ -788,12 +871,14 @@ fn check_single_file_path(
         Some(GateHit {
             kind: GateKind::HardBlock,
             reason,
+            is_delete: false,
         })
     };
     let req = |reason: String| {
         Some(GateHit {
             kind: GateKind::Requestable,
             reason,
+            is_delete: false,
         })
     };
 
@@ -807,6 +892,9 @@ fn check_single_file_path(
     }
 
     if is_write {
+        if is_gate_state_path(path, cwd) {
+            return hard("editing operguard state or policy files is blocked".into());
+        }
         if is_sensitive_env_path(path) || is_sensitive_env_path(&resolved_str) {
             return req("modifying .env can expose or break keys".into());
         }
@@ -828,31 +916,35 @@ fn check_single_file_path(
                     return req(format!("writing to protected path {rel}"));
                 }
             }
-            if let Some(adr_dir_raw) = policy.immutable_adr_dir.as_deref() {
-                let adr_dir = adr_dir_raw.trim_matches('/').to_ascii_lowercase();
-                let file_name = rel.rsplit('/').next().unwrap_or("");
-                let r = rx();
-                if !adr_dir.is_empty()
-                    && rel_low.starts_with(&format!("{adr_dir}/"))
-                    && r.adr_name.is_match(file_name)
-                    && resolved.is_file()
-                {
-                    if let Ok(bytes) = fs::read(&resolved) {
-                        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2000)]);
-                        if r.adr_status.is_match(&head) {
-                            return req(format!(
-                                "an accepted ADR is immutable: {rel}; write a new ADR with supersedes instead"
-                            ));
-                        }
-                    }
-                }
-            }
         }
         if enforce_boundary && !is_allowed_write_path(root, policy, &resolved_str) {
             return req(format!("write outside the allowed workspace root: {path}"));
         }
     }
     None
+}
+
+pub fn collect_file_targets(
+    policy: &Policy,
+    tool: &str,
+    explicit_paths: &[String],
+    content: Option<&str>,
+) -> Vec<String> {
+    let mut all_paths: Vec<String> = explicit_paths.to_vec();
+    if policy.is_write_tool(tool) {
+        if let Some(text) = content {
+            for p in paths_from_patch(text) {
+                if !all_paths.contains(&p) {
+                    all_paths.push(p);
+                }
+            }
+        }
+    }
+    all_paths
+}
+
+pub fn resolve_file_targets(cwd: &Path, targets: &[String]) -> Vec<PathBuf> {
+    targets.iter().map(|p| resolve_path(cwd, p)).collect()
 }
 
 pub fn classify_file_paths(
@@ -870,21 +962,14 @@ pub fn classify_file_paths(
         return None;
     }
 
-    let mut all_paths: Vec<String> = explicit_paths.to_vec();
-    if is_write {
-        if let Some(text) = content {
-            for p in paths_from_patch(text) {
-                if !all_paths.contains(&p) {
-                    all_paths.push(p);
-                }
-            }
-        }
-    }
+    let all_paths = collect_file_targets(policy, tool, explicit_paths, content);
 
     // Check every path; remember first requestable so a later hard block still wins.
     let mut first_req: Option<GateHit> = None;
     for p in &all_paths {
-        if let Some(hit) = check_single_file_path(root, policy, is_read, is_write, p, cwd, enforce_boundary) {
+        if let Some(hit) =
+            check_single_file_path(root, policy, is_read, is_write, p, cwd, enforce_boundary)
+        {
             if hit.kind == GateKind::HardBlock {
                 return Some(hit);
             }
@@ -912,6 +997,7 @@ pub fn classify_file_paths(
                             "secret-looking content written to a tracked path ({})",
                             hits.join(", ")
                         ),
+                        is_delete: false,
                     });
                 }
             }
@@ -920,21 +1006,36 @@ pub fn classify_file_paths(
     None
 }
 
-pub fn format_block_message(hit: &GateHit, policy: &Policy) -> String {
+pub fn format_block_message(hit: &GateHit, policy: &Policy, target: TargetKind<'_>) -> String {
     match hit.kind {
         GateKind::HardBlock => format!(
             "OPERGUARD BLOCKED (hard): {}. This cannot be overridden with `operguard request`.",
             hit.reason
         ),
         GateKind::Requestable => {
-            let trash = policy
-                .trash_hint
-                .as_deref()
-                .unwrap_or("the Recycle Bin");
+            let trash_part = if hit.is_delete {
+                let trash = policy.trash_hint.as_deref().unwrap_or("the Recycle Bin");
+                format!(" Prefer moving files to {trash} instead of deleting.")
+            } else {
+                String::new()
+            };
+            let ask_part = match target {
+                TargetKind::Command { shell_hint } => {
+                    let shell_flag = shell_hint
+                        .map(|s| format!(" --shell {s}"))
+                        .unwrap_or_default();
+                    format!(
+                        "operguard request --reason \"<why>\"{shell_flag} --command '<exact command>'"
+                    )
+                }
+                TargetKind::FileWrite { path } => format!(
+                    "operguard request --reason \"<why>\" --path \"{path}\" \
+                     (grants one write/edit to that exact file for 2 minutes)"
+                ),
+            };
             format!(
-                "OPERGUARD BLOCKED: {}. Prefer moving files to {trash} instead of deleting. \
-                 If this exact command is genuinely needed, ask the owner with: \
-                 operguard request --reason \"<why>\" --command '<exact command>' \
+                "OPERGUARD BLOCKED: {}.{trash_part} If this exact action is genuinely needed, \
+                 ask the owner with: {ask_part} \
                  (opens a native No / Explain / Allow once dialog). Do not work around the gate.",
                 hit.reason
             )
@@ -945,7 +1046,7 @@ pub fn format_block_message(hit: &GateHit, policy: &Policy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{ExtraRule, find_paths, load_env_values_from_text};
+    use crate::policy::{ExtraRule, find_paths, load_env_values_from_text, redact_secrets};
     use serde_json::json;
 
     #[test]
@@ -953,6 +1054,7 @@ mod tests {
         let root = Path::new("C:/repo");
         let mut policy = Policy::default();
         policy.allow_command_patterns.push(".*".into());
+        policy.compile_extras().unwrap();
         for c in [
             "format C:",
             "cat .env",
@@ -964,6 +1066,8 @@ mod tests {
             "cat ~/.kube/config",
             "cat ~/.docker/config.json",
             "cat ~/.npmrc",
+            r#"Set-Content C:\Users\x\AppData\Local\operguard\grants.json "[]""#,
+            r#"echo x > C:/Users/x/AppData/Roaming/operguard/policy.json"#,
         ] {
             let hit = classify_command(root, &policy, c, root).expect("must block");
             assert_eq!(hit.kind, GateKind::HardBlock, "expected HardBlock for {c}");
@@ -973,12 +1077,15 @@ mod tests {
     }
 
     #[test]
-    fn requestable_rules_and_bypasses() {
+    fn requestable_rules_bypasses_and_carets() {
         let root = Path::new("C:/repo");
-        let policy = Policy::default();
+        let mut policy = Policy::default();
+        policy.compile_extras().unwrap();
         for c in [
             "rm -rf src",
+            "r^m -rf src",
             "git reset --hard",
+            "g^it push --force origin main",
             "git -C sub/repo push --force origin main",
             "git -C sub/repo push --force-with-lease origin main",
             "git -c core.hooksPath=/dev/null reset --hard",
@@ -1002,6 +1109,9 @@ mod tests {
             let hit = classify_command(root, &policy, c, root).expect("must block");
             assert_eq!(hit.kind, GateKind::Requestable, "expected Requestable for {c}");
         }
+        assert!(classify_command(root, &policy, "rm -rf src", root).unwrap().is_delete);
+        assert!(!classify_command(root, &policy, "git push --force origin main", root).unwrap().is_delete);
+
         for safe in [
             "git status",
             "git -C sub/repo status",
@@ -1015,9 +1125,52 @@ mod tests {
     }
 
     #[test]
+    fn contextual_messages_and_file_write_hint() {
+        let mut policy = Policy::default();
+        policy.trash_hint = Some("my-trash <path>".into());
+
+        let del_msg = format_block_message(
+            &GateHit {
+                kind: GateKind::Requestable,
+                reason: "recursive delete of src".into(),
+                is_delete: true,
+            },
+            &policy,
+            TargetKind::Command { shell_hint: Some("bash") },
+        );
+        assert!(del_msg.contains("my-trash <path>"));
+        assert!(del_msg.contains("--shell bash"));
+
+        let push_msg = format_block_message(
+            &GateHit {
+                kind: GateKind::Requestable,
+                reason: "force push".into(),
+                is_delete: false,
+            },
+            &policy,
+            TargetKind::Command { shell_hint: None },
+        );
+        assert!(!push_msg.contains("my-trash"));
+
+        let file_msg = format_block_message(
+            &GateHit {
+                kind: GateKind::Requestable,
+                reason: "write outside workspace".into(),
+                is_delete: false,
+            },
+            &policy,
+            TargetKind::FileWrite { path: "C:/outside/x.txt" },
+        );
+        assert!(!file_msg.contains("my-trash"));
+        assert!(!file_msg.contains("--command"));
+        assert!(file_msg.contains(r#"--path "C:/outside/x.txt""#));
+    }
+
+    #[test]
     fn read_files_paths_array_and_file_tools() {
         let root = Path::new("C:/repo");
-        let policy = Policy::default();
+        let mut policy = Policy::default();
+        policy.compile_extras().unwrap();
 
         let payload = json!({
             "tool_name": "read_files",
@@ -1046,6 +1199,20 @@ mod tests {
             .kind,
             GateKind::Requestable
         );
+        assert_eq!(
+            classify_file_paths(
+                root,
+                &policy,
+                "write_file",
+                &["C:/Users/x/AppData/Local/operguard/grants.json".to_string()],
+                Some("[]"),
+                root,
+                true
+            )
+            .unwrap()
+            .kind,
+            GateKind::HardBlock
+        );
         let patch = "*** Update File: C:/outside/evil.txt\n+hello\n";
         assert_eq!(
             classify_file_paths(root, &policy, "apply_patch", &[], Some(patch), root, true)
@@ -1071,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn external_policy_extensions_and_env_filtering() {
+    fn external_policy_extensions_env_filter_and_redaction() {
         let root = Path::new("C:/repo");
         let mut policy = Policy::default();
         policy.extra_hard_blocks.push(ExtraRule {
@@ -1086,7 +1253,7 @@ mod tests {
         policy.extra_cred_paths.push(r"custom\.vault$".into());
         policy.allow_command_patterns.push(r"^git branch -D tmp-".into());
         policy.trash_hint = Some("my-trash <path>".into());
-        policy.validate().expect("valid policy");
+        policy.compile_extras().expect("valid policy");
 
         assert_eq!(
             classify_command(root, &policy, "DROP DATABASE prod", root)
@@ -1129,24 +1296,27 @@ mod tests {
             .kind,
             GateKind::Requestable
         );
-        let msg = format_block_message(
-            &GateHit {
-                kind: GateKind::Requestable,
-                reason: "test".into(),
-            },
-            &policy,
-        );
-        assert!(msg.contains("my-trash <path>"));
 
         let env_text = "PUBLIC_URL=https://example.com/very-long-url\nAPI_KEY=changeme_placeholder_12345\nAPP_NAME=abcdefghijklmnopqrstuv\nexport API_TOKEN=z9y8x7w6v5u4t3s2r1q0p9o8\n";
         let vals = load_env_values_from_text(env_text);
         assert_eq!(vals, vec!["z9y8x7w6v5u4t3s2r1q0p9o8"]);
+
+        let fake_tok = format!("{}-{}", "sk", "a".repeat(24));
+        let line = format!("curl -H 'Bearer {fake_tok}' -d 'z9y8x7w6v5u4t3s2r1q0p9o8'");
+        let red = redact_secrets(&line, &vals, Some(&policy));
+        assert!(!red.contains(&fake_tok));
+        assert!(!red.contains("z9y8x7w6v5u4t3s2r1q0p9o8"));
+        assert!(red.contains("[REDACTED:openai]"));
+        assert!(red.contains("[REDACTED:env_value]"));
     }
 
     #[test]
     fn standalone_request_anti_chaining() {
         assert!(is_standalone_request(
             r#"operguard request --reason "cleanup" --command 'rm -rf old'"#
+        ));
+        assert!(is_standalone_request(
+            r#"operguard request --reason "write outside" --path "C:/outside/x.txt""#
         ));
         assert!(is_standalone_request(
             r#"& "C:\bin\operguard.exe" request --reason "ok" --command 'git push --force'"#

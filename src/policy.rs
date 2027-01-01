@@ -8,13 +8,25 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RIGHT_NULL: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "nul", "$null"];
+const MAX_HOOKS_LOG_BYTES: u64 = 2 * 1024 * 1024;
+pub const FILE_GRANT_TTL_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtraRule {
     pub pattern: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledExtras {
+    pub cred_paths: Vec<Regex>,
+    pub secret_patterns: Vec<(Regex, String)>,
+    pub hard_blocks: Vec<(Regex, String)>,
+    pub requestables: Vec<(Regex, String)>,
+    pub allow_command_patterns: Vec<Regex>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +37,6 @@ pub struct Policy {
     pub write_tools: Vec<String>,
     pub read_tools: Vec<String>,
     pub shell_tools: Vec<String>,
-    pub all_tools: Vec<String>,
     pub allowed_write_roots: Vec<String>,
     pub external_temp_roots: Vec<String>,
     pub secret_sinks: Vec<String>,
@@ -36,7 +47,6 @@ pub struct Policy {
     // Optional personal / workspace extensions loaded from an external policy.json
     // (none of these are populated in the repo defaults).
     pub trash_hint: Option<String>,
-    pub immutable_adr_dir: Option<String>,
     pub extra_write_tools: Vec<String>,
     pub extra_read_tools: Vec<String>,
     pub extra_shell_tools: Vec<String>,
@@ -48,6 +58,8 @@ pub struct Policy {
     pub extra_hard_blocks: Vec<ExtraRule>,
     pub extra_requestables: Vec<ExtraRule>,
     pub allow_command_patterns: Vec<String>,
+    #[serde(skip)]
+    pub compiled: Option<CompiledExtras>,
 }
 
 impl Default for Policy {
@@ -95,59 +107,6 @@ impl Default for Policy {
                 "call_tool".into(),
                 "call_mcp_tool".into(),
             ],
-            all_tools: vec![
-                "write_file".into(),
-                "str_replace".into(),
-                "apply_patch".into(),
-                "write".into(),
-                "edit".into(),
-                "patch".into(),
-                "multiedit".into(),
-                "read_files".into(),
-                "read_tool_output".into(),
-                "read_file".into(),
-                "read".into(),
-                "view_file".into(),
-                "code_search".into(),
-                "glob".into(),
-                "list_directory".into(),
-                "run_terminal_command".into(),
-                "terminal".into(),
-                "process".into(),
-                "bash".into(),
-                "powershell".into(),
-                "shell".into(),
-                "pty_spawn".into(),
-                "pty_write".into(),
-                "load_tools".into(),
-                "call_tool".into(),
-                "search_mcp_tools".into(),
-                "call_mcp_tool".into(),
-                "search_integration_tools".into(),
-                "get_integration_tool_schemas".into(),
-                "run_integration_tools".into(),
-                "connect_integration".into(),
-                "ask_questions".into(),
-                "generate_image".into(),
-                "web_search".into(),
-                "read_url".into(),
-                "researcher_web".into(),
-                "spawn_agents".into(),
-                "freebuff_auditor".into(),
-                "gravity_index".into(),
-                "render_ui".into(),
-                "reveal_file".into(),
-                "request_elevation".into(),
-                "propose_hook".into(),
-                "search_history".into(),
-                "read_thread_context".into(),
-                "watch_pr_checks".into(),
-                "cloud_read_document".into(),
-                "cloud_read_skill".into(),
-                "cloud_manage_skills".into(),
-                "report_project_profile".into(),
-                "report_task_check".into(),
-            ],
             allowed_write_roots: vec![".".into()],
             external_temp_roots: vec![
                 "/tmp".into(),
@@ -181,7 +140,6 @@ impl Default for Policy {
             max_command_chars: 20_000,
             dialog_timeout_secs: 60,
             trash_hint: None,
-            immutable_adr_dir: None,
             extra_write_tools: Vec::new(),
             extra_read_tools: Vec::new(),
             extra_shell_tools: Vec::new(),
@@ -193,6 +151,7 @@ impl Default for Policy {
             extra_hard_blocks: Vec::new(),
             extra_requestables: Vec::new(),
             allow_command_patterns: Vec::new(),
+            compiled: None,
         }
     }
 }
@@ -238,28 +197,44 @@ impl Policy {
             + self.extra_hard_blocks.len()
             + self.extra_requestables.len()
             + self.allow_command_patterns.len()
-            + usize::from(self.immutable_adr_dir.is_some())
             + usize::from(self.trash_hint.is_some())
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn compile_extras(&mut self) -> Result<()> {
+        let mut cred_paths = Vec::with_capacity(self.extra_cred_paths.len());
         for pat in &self.extra_cred_paths {
-            Regex::new(pat).with_context(|| format!("invalid regex in extra_cred_paths: {pat}"))?;
+            cred_paths.push(
+                Regex::new(pat)
+                    .with_context(|| format!("invalid regex in extra_cred_paths: {pat}"))?,
+            );
         }
+        let mut allow_command_patterns = Vec::with_capacity(self.allow_command_patterns.len());
         for pat in &self.allow_command_patterns {
-            Regex::new(pat)
-                .with_context(|| format!("invalid regex in allow_command_patterns: {pat}"))?;
+            allow_command_patterns.push(
+                Regex::new(pat)
+                    .with_context(|| format!("invalid regex in allow_command_patterns: {pat}"))?,
+            );
         }
-        for (group, rules) in [
-            ("extra_secret_patterns", &self.extra_secret_patterns),
-            ("extra_hard_blocks", &self.extra_hard_blocks),
-            ("extra_requestables", &self.extra_requestables),
-        ] {
+        let compile_rules = |group: &str, rules: &[ExtraRule]| -> Result<Vec<(Regex, String)>> {
+            let mut out = Vec::with_capacity(rules.len());
             for r in rules {
-                Regex::new(&r.pattern)
+                let re = Regex::new(&r.pattern)
                     .with_context(|| format!("invalid regex in {group}: {}", r.pattern))?;
+                out.push((re, r.reason.clone()));
             }
-        }
+            Ok(out)
+        };
+        let secret_patterns = compile_rules("extra_secret_patterns", &self.extra_secret_patterns)?;
+        let hard_blocks = compile_rules("extra_hard_blocks", &self.extra_hard_blocks)?;
+        let requestables = compile_rules("extra_requestables", &self.extra_requestables)?;
+
+        self.compiled = Some(CompiledExtras {
+            cred_paths,
+            secret_patterns,
+            hard_blocks,
+            requestables,
+            allow_command_patterns,
+        });
         Ok(())
     }
 }
@@ -301,6 +276,10 @@ pub fn default_log_dir() -> PathBuf {
         .join("operguard")
 }
 
+pub fn grants_path() -> PathBuf {
+    default_log_dir().join("grants.json")
+}
+
 pub fn load_policy(explicit: Option<&Path>) -> Result<(Policy, Option<PathBuf>)> {
     let path = if let Some(p) = explicit {
         Some(p.to_path_buf())
@@ -309,13 +288,15 @@ pub fn load_policy(explicit: Option<&Path>) -> Result<(Policy, Option<PathBuf>)>
         if cfg.is_file() { Some(cfg) } else { None }
     };
     let Some(path) = path else {
-        return Ok((Policy::default(), None));
+        let mut p = Policy::default();
+        p.compile_extras()?;
+        return Ok((p, None));
     };
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("failed to read policy {}", path.display()))?;
-    let policy: Policy = serde_json::from_str(&raw)
+    let mut policy: Policy = serde_json::from_str(&raw)
         .with_context(|| format!("invalid policy JSON {}", path.display()))?;
-    policy.validate()?;
+    policy.compile_extras()?;
     Ok((policy, Some(path)))
 }
 
@@ -518,17 +499,36 @@ pub fn log_shape(payload: &Value) {
     let _ = fs::write(&log, lines.join("\n") + "\n");
 }
 
-pub fn log_event(mode: &str, tool: &str, target: Option<&str>, reason: Option<&str>) {
+fn rotate_if_large(log: &Path) {
+    if let Ok(meta) = fs::metadata(log) {
+        if meta.len() >= MAX_HOOKS_LOG_BYTES {
+            let bak = log.with_extension("log.1");
+            let _ = fs::remove_file(&bak);
+            let _ = fs::rename(log, &bak);
+        }
+    }
+}
+
+pub fn log_event(
+    mode: &str,
+    tool: &str,
+    target: Option<&str>,
+    reason: Option<&str>,
+    env_values: &[String],
+    policy: Option<&Policy>,
+) {
     let now = Utc::now();
     let ts = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let dir = default_log_dir();
     let _ = fs::create_dir_all(&dir);
     let log = dir.join("hooks.log");
+    rotate_if_large(&log);
     let verdict = if reason.is_some() { "blocked" } else { "allowed" };
     let tool_disp = if tool.is_empty() { "?" } else { tool };
     let line = if let Some(t) = target {
         let collapsed: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        let clipped: String = collapsed.chars().take(260).collect();
+        let redacted = redact_secrets(&collapsed, env_values, policy);
+        let clipped: String = redacted.chars().take(260).collect();
         format!("{ts} mode={mode} tool={tool_disp} target={clipped:?} verdict={verdict}\n")
     } else {
         format!("{ts} mode={mode} tool={tool_disp} verdict={verdict}\n")
@@ -536,7 +536,8 @@ pub fn log_event(mode: &str, tool: &str, target: Option<&str>, reason: Option<&s
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) {
         let _ = f.write_all(line.as_bytes());
         if let Some(r) = reason {
-            let _ = writeln!(f, "  reason: {r}");
+            let safe_r = redact_secrets(r, env_values, policy);
+            let _ = writeln!(f, "  reason: {safe_r}");
         }
     }
 }
@@ -545,10 +546,113 @@ pub fn log_error(msg: &str) {
     let dir = default_log_dir();
     let _ = fs::create_dir_all(&dir);
     let log = dir.join("errors.log");
+    rotate_if_large(&log);
     let ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) {
         let _ = writeln!(f, "{ts} OperGuardError: {msg}");
     }
+}
+
+// --- Single-use file-write grants (written only by `operguard request --path`) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FileGrant {
+    path: String,
+    expires_at_unix: u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn grant_key(path: &Path) -> String {
+    let s = normalize_lexical(path).to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn load_grants_file(path: &Path) -> Vec<FileGrant> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let now = unix_now();
+    serde_json::from_str::<Vec<FileGrant>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| g.expires_at_unix > now)
+        .collect()
+}
+
+fn save_grants_file(path: &Path, grants: &[FileGrant]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if grants.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    let body = serde_json::to_string_pretty(grants)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn add_file_grant(canonical_path: &Path, ttl_secs: u64) -> Result<()> {
+    let gp = grants_path();
+    let mut grants = load_grants_file(&gp);
+    let key = grant_key(canonical_path);
+    grants.retain(|g| g.path != key);
+    grants.push(FileGrant {
+        path: key,
+        expires_at_unix: unix_now().saturating_add(ttl_secs),
+    });
+    save_grants_file(&gp, &grants)
+}
+
+/// If every path in `resolved_paths` has an unexpired grant, consume them atomically and return true.
+pub fn consume_file_grants(resolved_paths: &[PathBuf]) -> bool {
+    if resolved_paths.is_empty() {
+        return false;
+    }
+    let gp = grants_path();
+    if !gp.is_file() {
+        return false;
+    }
+    let mut grants = load_grants_file(&gp);
+    let keys: Vec<String> = resolved_paths.iter().map(|p| grant_key(p)).collect();
+    if !keys.iter().all(|k| grants.iter().any(|g| &g.path == k)) {
+        return false;
+    }
+    grants.retain(|g| !keys.contains(&g.path));
+    let _ = save_grants_file(&gp, &grants);
+    true
+}
+
+/// True for OperGuard's own state files (`grants.json` and `policy.json`) so agents cannot forge
+/// approvals or weaken their own policy.
+pub fn is_gate_state_path(raw: &str, cwd: &Path) -> bool {
+    let resolved = resolve_path(cwd, raw);
+    let norm = resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let raw_norm = raw.replace('\\', "/").to_ascii_lowercase();
+    for needle in [
+        "/operguard/grants.json",
+        "/operguard/grants.json.tmp",
+        "/operguard/policy.json",
+    ] {
+        if norm.ends_with(needle) || raw_norm.ends_with(needle) {
+            return true;
+        }
+    }
+    let gp = grants_path().to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let cp = default_config_path().to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm == gp || norm == cp
 }
 
 fn expand_env_vars(raw: &str) -> String {
@@ -849,9 +953,15 @@ pub fn secret_hits(text: &str, env_values: &[String], policy: &Policy) -> Vec<St
             hits.push((*name).to_string());
         }
     }
-    for rule in &policy.extra_secret_patterns {
-        if let Ok(re) = Regex::new(&rule.pattern) {
+    if let Some(compiled) = &policy.compiled {
+        for (re, label) in &compiled.secret_patterns {
             if re.is_match(slice) {
+                hits.push(label.clone());
+            }
+        }
+    } else {
+        for rule in &policy.extra_secret_patterns {
+            if Regex::new(&rule.pattern).is_ok_and(|re| re.is_match(slice)) {
                 hits.push(rule.reason.clone());
             }
         }
@@ -863,4 +973,33 @@ pub fn secret_hits(text: &str, env_values: &[String], policy: &Policy) -> Vec<St
         hits.push("env_value".to_string());
     }
     hits
+}
+
+pub fn redact_secrets(text: &str, env_values: &[String], policy: Option<&Policy>) -> String {
+    let sp = secret_patterns();
+    let mut out = text.to_string();
+    for (name, re) in &sp.items {
+        out = re.replace_all(&out, format!("[REDACTED:{name}]")).into_owned();
+    }
+    if let Some(p) = policy {
+        if let Some(compiled) = &p.compiled {
+            for (re, label) in &compiled.secret_patterns {
+                out = re.replace_all(&out, format!("[REDACTED:{label}]")).into_owned();
+            }
+        } else {
+            for rule in &p.extra_secret_patterns {
+                if let Ok(re) = Regex::new(&rule.pattern) {
+                    out = re
+                        .replace_all(&out, format!("[REDACTED:{}]", rule.reason))
+                        .into_owned();
+                }
+            }
+        }
+    }
+    for val in env_values {
+        if !val.is_empty() && out.contains(val.as_str()) {
+            out = out.replace(val.as_str(), "[REDACTED:env_value]");
+        }
+    }
+    out
 }

@@ -63,43 +63,39 @@ operguard --freebuff --root <dir>     # Freebuff PreToolUse hook
 operguard --opencode --root <dir>     # OpenCode hook (--lite alias supported)
 operguard --cursor   --root <dir>     # Cursor beforeShellExecution hook
 operguard --claude   --root <dir>     # Claude Code PreToolUse hook
-operguard request --reason "..." --command '<exact>' [--cwd <dir>] [--timeout-secs 60] [--shell pwsh|cmd|bash]
+operguard request --reason "..." --command '<exact>' [--cwd <dir>] [--timeout-secs 60] [--shell auto|pwsh|cmd|bash]
+operguard request --reason "..." --path "<file>" [--cwd <dir>] [--timeout-secs 60]
 operguard init [freebuff|opencode|cursor|claude|all] [--dry-run]
 operguard policy [--write] [--strict-boundary]
 operguard doctor
 ```
 
-Logs are written without secret values (clipped to 260 chars) to `%LOCALAPPDATA%\operguard\hooks.log` on Windows or `~/.local/share/operguard/hooks.log` elsewhere.
+- **Command approval:** runs that exact approved command once in-memory (no chaining). `--shell bash` on Windows prefers Git Bash over WSL `System32\bash.exe`.
+- **File approval (`--path`):** writes a single-use, 120-second grant to `%LOCALAPPDATA%\operguard\grants.json` (hard-blocked from agent edits) so the next `write_file`/`edit` to that exact canonical file passes once.
+- **Hard blocks** (`.env` reads, SSH/cloud creds, env dumps, disk wipes, and edits to `operguard/grants.json` or `operguard/policy.json`) can never be overridden.
+- **Fail-closed:** malformed stdin JSON and invalid regexes return `exit 2`.
+- **Logs:** secrets and `.env` values are redacted, targets clipped to 260 chars, rotated at 2 MB (`hooks.log` → `hooks.log.1`) in `%LOCALAPPDATA%\operguard\hooks.log` on Windows or `~/.local/share/operguard/hooks.log` elsewhere.
+- **Delete hints:** `trash_hint` is shown only on delete blocks, never on force-push, secret, or outside-workspace blocks.
 
 ## External `policy.json` (not bundled in the repo)
 
-OperGuard works zero-config with built-in defaults. To add your own rules, protected paths, secret sinks, credential paths, ADR immutability, or allowlist overrides without modifying the source code, create `%APPDATA%\operguard\policy.json` (Windows), `~/.config/operguard/policy.json` (macOS/Linux), or pass `--policy <file>`.
+OperGuard works zero-config with built-in defaults. To add your own rules, protected paths, secret sinks, credential paths, or allowlist overrides without modifying the source code, create `%APPDATA%\operguard\policy.json` (Windows), `~/.config/operguard/policy.json` (macOS/Linux), or pass `--policy <file>`.
 
-Every field is optional — omitted fields inherit the built-in defaults automatically (so future upgrades never break your personal file):
+Every field is optional — omitted fields inherit the built-in defaults, and all regexes are compiled once at load time (invalid regexes fail closed with `exit 2`).
 
-```json
-{
-  "trash_hint": "your Recycle Bin helper",
-  "immutable_adr_dir": "docs/decisions",
-  "extra_protected_prefixes": ["data/local.db", ".project-id"],
-  "extra_secret_sinks": ["local_data/**", "backups/**"],
-  "extra_cred_paths": ["custom\\.vault$"],
-  "extra_hard_blocks": [
-    { "pattern": "\\bdrop\\s+database\\b", "reason": "DROP DATABASE is blocked" }
-  ],
-  "extra_requestables": [
-    { "pattern": "\\bterraform\\s+destroy\\b", "reason": "terraform destroy needs confirmation" }
-  ],
-  "extra_secret_patterns": [],
-  "extra_disposable_dirs": [],
-  "extra_read_tools": [],
-  "extra_write_tools": [],
-  "extra_shell_tools": [],
-  "allow_command_patterns": ["^git branch -D tmp-"]
-}
-```
-
-Invalid regexes fail closed (`exit 2`). `allow_command_patterns` only bypasses requestable rules — it can **never** override hard blocks (`.env` reads, SSH/cloud credentials, env dumps, disk wipes, or `extra_hard_blocks`).
+| Field | Purpose |
+|---|---|
+| `trash_hint` | Suggested Recycle Bin command shown on delete blocks only |
+| `dialog_timeout_secs` | Default `request` auto-deny timeout (`10..=600`) |
+| `extra_protected_prefixes` | Relative paths/prefixes (or `*.db`) requiring confirmation on write |
+| `extra_secret_sinks` | Glob patterns allowed to hold secret-looking content |
+| `extra_cred_paths` | Regexes for credential files hard-blocked on read / confirmable on copy |
+| `extra_secret_patterns` | `{ "pattern": "...", "reason": "..." }` for secret detection and log redaction |
+| `extra_hard_blocks` | `{ "pattern": "...", "reason": "..." }` — never overridable |
+| `extra_requestables` | `{ "pattern": "...", "reason": "..." }` — confirmable via `request` |
+| `extra_disposable_dirs` | Extra directory names allowed for recursive cleanup |
+| `extra_read_tools` / `extra_write_tools` / `extra_shell_tools` | Extra harness tool names |
+| `allow_command_patterns` | Regex allowlist for requestable false positives (never overrides hard blocks) |
 
 ## Build
 

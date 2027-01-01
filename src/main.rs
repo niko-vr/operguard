@@ -11,12 +11,13 @@ mod prompt;
 mod rules;
 
 use policy::{
-    default_config_path, default_log_dir, find_field, find_paths, load_policy, log_error,
-    log_event, log_shape, resolve_path, user_home,
+    FILE_GRANT_TTL_SECS, add_file_grant, consume_file_grants, default_config_path, default_log_dir,
+    find_field, find_paths, load_env_values, load_policy, log_error, log_event, log_shape,
+    resolve_path, user_home,
 };
 use rules::{
-    GateHit, GateKind, classify_command, classify_command_with_passthrough, classify_file_paths,
-    format_block_message,
+    GateHit, GateKind, TargetKind, classify_command, classify_command_with_passthrough,
+    classify_file_paths, collect_file_targets, format_block_message, resolve_file_targets,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -38,22 +39,25 @@ enum InitTarget {
 
 #[derive(Subcommand)]
 enum SubCmd {
-    /// Open the native Windows No / Explain / Allow once dialog for one blocked command.
+    /// Open the native Windows No / Explain / Allow once dialog for one blocked command or file write.
     Request {
-        /// Short plain-language reason why this command is needed
+        /// Short plain-language reason why this action is needed
         #[arg(long)]
         reason: String,
-        /// Exact command to run once if approved
-        #[arg(long)]
-        command: String,
+        /// Exact shell command to run once if approved
+        #[arg(long, conflicts_with = "path")]
+        command: Option<String>,
+        /// Exact file path to unlock for one write/edit (2-minute single-use grant)
+        #[arg(long, conflicts_with = "command")]
+        path: Option<String>,
         /// Working directory (defaults to current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Dialog auto-deny timeout in seconds (10..=600)
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
-        /// Shell used to run the approved command (pwsh, cmd, or bash)
-        #[arg(long, default_value = "pwsh")]
+        /// Dialog auto-deny timeout in seconds (10..=600; defaults to policy dialog_timeout_secs)
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Shell used to run the approved command (auto, pwsh, cmd, or bash)
+        #[arg(long, default_value = "auto")]
         shell: String,
         /// Optional risk heading override (used with --preview-bmp)
         #[arg(long)]
@@ -207,17 +211,19 @@ fn emit_allow(mode: Mode) -> u8 {
     0
 }
 
-fn read_stdin_payload(args: &Args) -> Value {
+fn read_stdin_payload(args: &Args) -> Result<Value> {
     if args.command.is_some() || args.path.is_some() || io::stdin().is_terminal() {
-        return Value::Null;
+        return Ok(Value::Null);
     }
     let mut raw = String::new();
-    let _ = io::stdin().read_to_string(&mut raw);
+    io::stdin()
+        .read_to_string(&mut raw)
+        .context("failed to read stdin")?;
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return Value::Null;
+        return Ok(Value::Null);
     }
-    serde_json::from_str(trimmed).unwrap_or(Value::Null)
+    serde_json::from_str(trimmed).context("invalid JSON on stdin")
 }
 
 fn run_hook(args: &Args) -> u8 {
@@ -240,7 +246,16 @@ fn run_hook(args: &Args) -> u8 {
         }
     };
 
-    let payload = read_stdin_payload(args);
+    let payload = match read_stdin_payload(args) {
+        Ok(v) => v,
+        Err(err) => {
+            log_error(&format!("fail-closed payload error: {err:#}"));
+            return emit_block(
+                mode,
+                "OPERGUARD BLOCKED (hard): invalid hook payload JSON (fail-closed).",
+            );
+        }
+    };
     if args.log_shape && !payload.is_null() {
         log_shape(&payload);
     }
@@ -276,22 +291,36 @@ fn run_hook(args: &Args) -> u8 {
     let low_tool = tool.to_ascii_lowercase();
     let is_shell_tool = low_tool.is_empty() || policy.is_shell_tool(&low_tool);
     let is_file_tool = policy.is_write_tool(&low_tool) || policy.is_read_tool(&low_tool);
-
     let enforce_boundary = mode == Mode::Freebuff || policy.enforce_write_boundary;
+    let env_values = load_env_values(&root);
 
-    let hit = if let Some(cmd) = command.as_deref().filter(|s| !s.trim().is_empty()) {
+    let (hit, shell_hint, file_hint, granted) = if let Some(cmd) =
+        command.as_deref().filter(|s| !s.trim().is_empty())
+    {
         if is_shell_tool || !is_file_tool {
-            classify_command_with_passthrough(&root, &policy, cmd, &cwd)
+            let sh = if mode == Mode::Freebuff && low_tool == "bash" {
+                Some("bash")
+            } else {
+                None
+            };
+            (
+                classify_command_with_passthrough(&root, &policy, cmd, &cwd),
+                sh,
+                None,
+                false,
+            )
         } else {
-            None
+            (None, None, None, false)
         }
-    } else if !paths.is_empty() || (is_file_tool && content.as_deref().is_some_and(|s| !s.is_empty())) {
+    } else if !paths.is_empty()
+        || (is_file_tool && content.as_deref().is_some_and(|s| !s.is_empty()))
+    {
         let effective_tool = if low_tool.is_empty() {
             "write_file"
         } else {
             low_tool.as_str()
         };
-        classify_file_paths(
+        let mut h = classify_file_paths(
             &root,
             &policy,
             effective_tool,
@@ -299,9 +328,22 @@ fn run_hook(args: &Args) -> u8 {
             content.as_deref(),
             &cwd,
             enforce_boundary,
-        )
+        );
+        let mut used_grant = false;
+        let all_targets = collect_file_targets(&policy, effective_tool, &paths, content.as_deref());
+        if let Some(ref hit_ref) = h {
+            if hit_ref.kind == GateKind::Requestable && policy.is_write_tool(effective_tool) {
+                let resolved = resolve_file_targets(&cwd, &all_targets);
+                if consume_file_grants(&resolved) {
+                    h = None;
+                    used_grant = true;
+                }
+            }
+        }
+        let fh = all_targets.into_iter().next();
+        (h, None, fh, used_grant)
     } else {
-        None
+        (None, None, None, false)
     };
 
     if paths.is_empty() {
@@ -315,36 +357,73 @@ fn run_hook(args: &Args) -> u8 {
         Some(paths.join(", "))
     };
     let target_for_log = command.as_deref().or(joined_paths.as_deref());
+    let log_mode = if granted {
+        format!("{mname}:grant")
+    } else {
+        mname.to_string()
+    };
     log_event(
-        mname,
+        &log_mode,
         if tool.is_empty() { "shell" } else { &tool },
         target_for_log,
         hit.as_ref().map(|h| h.reason.as_str()),
+        &env_values,
+        Some(&policy),
     );
 
     if let Some(h) = hit {
-        emit_block(mode, &format_block_message(&h, &policy))
+        let target = if let Some(ref fh) = file_hint {
+            TargetKind::FileWrite { path: fh.as_str() }
+        } else {
+            TargetKind::Command { shell_hint }
+        };
+        emit_block(mode, &format_block_message(&h, &policy, target))
     } else {
         emit_allow(mode)
     }
 }
 
+fn find_windows_bash() -> PathBuf {
+    for candidate in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from("bash")
+}
+
 fn run_approved_command(shell: &str, command: &str, cwd: &Path) -> Result<u8> {
-    let mut proc = match shell.to_ascii_lowercase().as_str() {
+    let low = shell.to_ascii_lowercase();
+    let mut proc = match low.as_str() {
         "cmd" | "cmd.exe" => {
             let mut c = Command::new("cmd.exe");
             c.args(["/d", "/s", "/c", command]);
             c
         }
         "bash" | "sh" => {
-            let mut c = Command::new(shell);
+            let exe = if cfg!(windows) && low == "bash" {
+                find_windows_bash()
+            } else {
+                PathBuf::from(shell)
+            };
+            let mut c = Command::new(exe);
             c.args(["-c", command]);
             c
         }
         _ => {
-            let mut c = Command::new("pwsh");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            c
+            if cfg!(windows) {
+                let mut c = Command::new("pwsh");
+                c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", command]);
+                c
+            }
         }
     };
     let status = proc
@@ -357,11 +436,13 @@ fn run_approved_command(shell: &str, command: &str, cwd: &Path) -> Result<u8> {
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_request(
     reason: String,
-    command: String,
+    command: Option<String>,
+    path: Option<String>,
     cwd_opt: Option<PathBuf>,
-    timeout_secs: u64,
+    timeout_opt: Option<u64>,
     shell: String,
     risk_override: Option<String>,
     preview_bmp: Option<PathBuf>,
@@ -373,13 +454,16 @@ fn run_request(
         .unwrap_or_else(|| root.to_path_buf());
 
     if let Some(out) = preview_bmp {
+        let display_cmd = command
+            .or_else(|| path.map(|p| format!("ALLOW ONE WRITE/EDIT TO:\n{p}")))
+            .unwrap_or_else(|| "rm -rf old-build".into());
         let risk = risk_override.unwrap_or_else(|| "recursive delete of old-build".into());
         let info = prompt::PromptInfo {
             risk_reason: &risk,
             reason: &reason,
-            command: &command,
+            command: &display_cmd,
             cwd: &cwd,
-            timeout_secs,
+            timeout_secs: timeout_opt.unwrap_or(60).clamp(10, 600),
         };
         return match prompt::render_preview_bmp(&info, &out) {
             Ok(()) => {
@@ -401,65 +485,208 @@ fn run_request(
             return 2;
         }
     };
+    let timeout_secs = timeout_opt.unwrap_or(policy.dialog_timeout_secs).clamp(10, 600);
+    let env_values = load_env_values(root);
 
-    let hit = classify_command(root, &policy, &command, &cwd).unwrap_or(GateHit {
-        kind: GateKind::Requestable,
-        reason: "owner confirmation requested".into(),
-    });
-
-    if hit.kind == GateKind::HardBlock {
-        log_event("request:hard", "shell", Some(&command), Some(&hit.reason));
-        eprintln!(
-            "OPERGUARD BLOCKED (hard): {}. This cannot be overridden with `operguard request`.",
-            hit.reason
-        );
-        return 2;
-    }
-
-    let info = prompt::PromptInfo {
-        risk_reason: &hit.reason,
-        reason: &reason,
-        command: &command,
-        cwd: &cwd,
-        timeout_secs,
-    };
-
-    match prompt::ask_owner(&info) {
-        prompt::Decision::AllowOnce => {
-            log_event("request:allow", "shell", Some(&command), None);
-            match run_approved_command(&shell, &command, &cwd) {
-                Ok(code) => code,
-                Err(err) => {
-                    log_error(&format!("request exec error: {err:#}"));
-                    eprintln!("OPERGUARD EXEC ERROR: {err:#}");
-                    1
+    match (command, path) {
+        (Some(cmd), None) => {
+            let hit = classify_command(root, &policy, &cmd, &cwd).unwrap_or(GateHit {
+                kind: GateKind::Requestable,
+                reason: "owner confirmation requested".into(),
+                is_delete: false,
+            });
+            if hit.kind == GateKind::HardBlock {
+                log_event(
+                    "request:hard",
+                    "shell",
+                    Some(&cmd),
+                    Some(&hit.reason),
+                    &env_values,
+                    Some(&policy),
+                );
+                eprintln!(
+                    "OPERGUARD BLOCKED (hard): {}. This cannot be overridden with `operguard request`.",
+                    hit.reason
+                );
+                return 2;
+            }
+            let info = prompt::PromptInfo {
+                risk_reason: &hit.reason,
+                reason: &reason,
+                command: &cmd,
+                cwd: &cwd,
+                timeout_secs,
+            };
+            match prompt::ask_owner(&info) {
+                prompt::Decision::AllowOnce => {
+                    log_event("request:allow", "shell", Some(&cmd), None, &env_values, Some(&policy));
+                    match run_approved_command(&shell, &cmd, &cwd) {
+                        Ok(code) => code,
+                        Err(err) => {
+                            log_error(&format!("request exec error: {err:#}"));
+                            eprintln!("OPERGUARD EXEC ERROR: {err:#}");
+                            1
+                        }
+                    }
+                }
+                prompt::Decision::Explain => {
+                    log_event(
+                        "request:explain",
+                        "shell",
+                        Some(&cmd),
+                        Some(&hit.reason),
+                        &env_values,
+                        Some(&policy),
+                    );
+                    eprintln!(
+                        "OPERGUARD EXPLAIN: the owner clicked \"Explain\". Do NOT run the command yet. \
+                         Explain plainly what this exact command does, what could be lost, and how to \
+                         undo it, then ask before trying again."
+                    );
+                    2
+                }
+                prompt::Decision::Timeout => {
+                    log_event(
+                        "request:timeout",
+                        "shell",
+                        Some(&cmd),
+                        Some(&hit.reason),
+                        &env_values,
+                        Some(&policy),
+                    );
+                    eprintln!(
+                        "OPERGUARD TIMEOUT: No response within {timeout_secs}s; treated as \"No\". \
+                         Do not retry or work around the gate."
+                    );
+                    2
+                }
+                prompt::Decision::Deny => {
+                    log_event(
+                        "request:deny",
+                        "shell",
+                        Some(&cmd),
+                        Some(&hit.reason),
+                        &env_values,
+                        Some(&policy),
+                    );
+                    eprintln!(
+                        "OPERGUARD DENIED: the owner clicked \"No\" (or closed the dialog). \
+                         Do not retry or work around the gate."
+                    );
+                    2
                 }
             }
         }
-        prompt::Decision::Explain => {
-            log_event("request:explain", "shell", Some(&command), Some(&hit.reason));
-            eprintln!(
-                "OPERGUARD EXPLAIN: the owner clicked \"Explain\". Do NOT run the command yet. \
-                 Explain plainly what this exact command does, what could be lost, and how to \
-                 undo it, then ask before trying again."
-            );
-            2
+        (None, Some(raw_path)) => {
+            let resolved = resolve_path(&cwd, &raw_path);
+            let hit = classify_file_paths(
+                root,
+                &policy,
+                "write_file",
+                std::slice::from_ref(&raw_path),
+                None,
+                &cwd,
+                true,
+            )
+            .unwrap_or(GateHit {
+                kind: GateKind::Requestable,
+                reason: format!("write/edit to {raw_path}"),
+                is_delete: false,
+            });
+            if hit.kind == GateKind::HardBlock {
+                log_event(
+                    "request:hard",
+                    "write_file",
+                    Some(&raw_path),
+                    Some(&hit.reason),
+                    &env_values,
+                    Some(&policy),
+                );
+                eprintln!(
+                    "OPERGUARD BLOCKED (hard): {}. This cannot be overridden with `operguard request`.",
+                    hit.reason
+                );
+                return 2;
+            }
+            let card = format!("ALLOW ONE WRITE/EDIT TO:\n{}", resolved.display());
+            let info = prompt::PromptInfo {
+                risk_reason: &hit.reason,
+                reason: &reason,
+                command: &card,
+                cwd: &cwd,
+                timeout_secs,
+            };
+            match prompt::ask_owner(&info) {
+                prompt::Decision::AllowOnce => {
+                    if let Err(err) = add_file_grant(&resolved, FILE_GRANT_TTL_SECS) {
+                        log_error(&format!("grant write error: {err:#}"));
+                        eprintln!("OPERGUARD GRANT ERROR: {err:#}");
+                        return 1;
+                    }
+                    log_event(
+                        "request:allow-path",
+                        "write_file",
+                        Some(&raw_path),
+                        None,
+                        &env_values,
+                        Some(&policy),
+                    );
+                    println!(
+                        "OPERGUARD APPROVED: one write/edit to {} is allowed for {FILE_GRANT_TTL_SECS}s.",
+                        resolved.display()
+                    );
+                    0
+                }
+                prompt::Decision::Explain => {
+                    log_event(
+                        "request:explain",
+                        "write_file",
+                        Some(&raw_path),
+                        Some(&hit.reason),
+                        &env_values,
+                        Some(&policy),
+                    );
+                    eprintln!(
+                        "OPERGUARD EXPLAIN: the owner clicked \"Explain\". Do NOT edit the file yet. \
+                         Explain plainly what change you will make to this file and how to undo it."
+                    );
+                    2
+                }
+                prompt::Decision::Timeout => {
+                    log_event(
+                        "request:timeout",
+                        "write_file",
+                        Some(&raw_path),
+                        Some(&hit.reason),
+                        &env_values,
+                        Some(&policy),
+                    );
+                    eprintln!(
+                        "OPERGUARD TIMEOUT: No response within {timeout_secs}s; treated as \"No\". \
+                         Do not retry or work around the gate."
+                    );
+                    2
+                }
+                prompt::Decision::Deny => {
+                    log_event(
+                        "request:deny",
+                        "write_file",
+                        Some(&raw_path),
+                        Some(&hit.reason),
+                        &env_values,
+                        Some(&policy),
+                    );
+                    eprintln!(
+                        "OPERGUARD DENIED: the owner clicked \"No\" (or closed the dialog). \
+                         Do not retry or work around the gate."
+                    );
+                    2
+                }
+            }
         }
-        prompt::Decision::Timeout => {
-            log_event("request:timeout", "shell", Some(&command), Some(&hit.reason));
-            eprintln!(
-                "OPERGUARD TIMEOUT: No response within {timeout_secs}s; treated as \"No\". \
-                 Do not retry or work around the gate."
-            );
-            2
-        }
-        prompt::Decision::Deny => {
-            log_event("request:deny", "shell", Some(&command), Some(&hit.reason));
-            eprintln!(
-                "OPERGUARD DENIED: the owner clicked \"No\" (or closed the dialog). \
-                 Do not retry or work around the gate."
-            );
-            2
+        _ => {
+            eprintln!("error: pass either --command '<cmd>' or --path '<file>'");
+            1
         }
     }
 }
@@ -471,7 +698,11 @@ fn run_doctor(policy_path: Option<&Path>) -> u8 {
     let log_dir = default_log_dir();
     let (policy_ok, policy_src, custom_rules) = match load_policy(policy_path) {
         Ok((p, Some(path))) => ("ok", path.display().to_string(), p.custom_rules_count()),
-        Ok((p, None)) => ("ok (built-in default)", cfg.display().to_string(), p.custom_rules_count()),
+        Ok((p, None)) => (
+            "ok (built-in default)",
+            cfg.display().to_string(),
+            p.custom_rules_count(),
+        ),
         Err(e) => {
             eprintln!("policy error: {e:#}");
             ("error", cfg.display().to_string(), 0)
@@ -510,6 +741,7 @@ fn main() -> ExitCode {
         Some(SubCmd::Request {
             reason,
             command,
+            path,
             cwd,
             timeout_secs,
             shell,
@@ -518,6 +750,7 @@ fn main() -> ExitCode {
         }) => run_request(
             reason,
             command,
+            path,
             cwd,
             timeout_secs,
             shell,
@@ -535,8 +768,12 @@ fn main() -> ExitCode {
         }) => {
             let r = init_root.unwrap_or_else(|| root.clone());
             let res = match target {
-                InitTarget::Freebuff => init::init_freebuff(&r, bin.as_deref(), out.as_deref(), dry_run),
-                InitTarget::Opencode => init::init_opencode(&r, bin.as_deref(), out.as_deref(), dry_run),
+                InitTarget::Freebuff => {
+                    init::init_freebuff(&r, bin.as_deref(), out.as_deref(), dry_run)
+                }
+                InitTarget::Opencode => {
+                    init::init_opencode(&r, bin.as_deref(), out.as_deref(), dry_run)
+                }
                 InitTarget::Cursor => init::init_cursor(&r, bin.as_deref(), out.as_deref(), dry_run),
                 InitTarget::Claude => init::init_claude(&r, bin.as_deref(), out.as_deref(), dry_run),
                 InitTarget::All => init::init_freebuff(&r, bin.as_deref(), None, dry_run)
