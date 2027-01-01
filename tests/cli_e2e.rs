@@ -1,6 +1,6 @@
 use serde_json::json;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn run_bin(args: &[&str], stdin_data: &str, local_app_data: &Path) -> (i32, String, String) {
@@ -92,10 +92,17 @@ fn cli_end_to_end_fail_closed_redaction_and_grants() {
     // 3) Single-use grant: seed grants.json in isolated dir; first write passes, second blocks.
     let grants_file = local.join("operguard").join("grants.json");
     std::fs::create_dir_all(grants_file.parent().unwrap()).unwrap();
-    let key = outside
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
+    // Match grant_key(): canonicalize the existing parent, then apply Windows case-folding.
+    let canon_base = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    let mut canon_outside = canon_base.join("outside.txt");
+    let canon_s = canon_outside.to_string_lossy().into_owned();
+    if let Some(rest) = canon_s.strip_prefix(r"\\?\") {
+        canon_outside = PathBuf::from(rest);
+    }
+    let mut key = canon_outside.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        key = key.to_ascii_lowercase();
+    }
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

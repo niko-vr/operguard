@@ -70,7 +70,12 @@ case "$OS" in
     fi
     cp packaging/windows/install.ps1 README.md LICENSE "$STAGE/"
     ZIP="operguard-v$VERSION-windows-x64.zip"
-    (cd "$STAGE" && zip -q "$DIST/$ZIP" operguard.exe install.ps1 README.md LICENSE)
+    rm -f "$DIST/$ZIP"
+    if command -v zip >/dev/null 2>&1; then
+      (cd "$STAGE" && zip -q "$DIST/$ZIP" operguard.exe install.ps1 README.md LICENSE)
+    else
+      powershell.exe -NoProfile -Command "Compress-Archive -Path '$STAGE/operguard.exe','$STAGE/install.ps1','$STAGE/README.md','$STAGE/LICENSE' -DestinationPath '$DIST/$ZIP' -Force"
+    fi
     echo "wrote $DIST/$ZIP"
     ;;
   *)
