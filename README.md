@@ -1,0 +1,89 @@
+# OperGuard
+
+A single-binary Rust `PreToolUse` safety gate with a native Windows confirmation dialog (**No / Explain / Allow once**) built for **Freebuff**, **OpenCode**, **Cursor**, and **Claude Code**.
+
+Most agent hooks either block everything silently or nag you on every command. OperGuard uses a two-step flow:
+
+1. Risky commands fail fast and quietly in the hook (`exit 2`).
+2. When a command is genuinely needed, the agent calls `operguard request --reason "..." --command '<exact>'`, which pops up a dark matte native confirmation dialog.
+3. The dialog has a **1-second click guard** on all three buttons, defaults focus to **No**, auto-denies after **60 s**, and includes an **Explain** button that asks the agent to explain what the command does before running it.
+4. If approved, OperGuard executes **that exact command once in memory** — no approval tokens on disk, no shell chaining (`;`, `&&`, `|`, `$(...)`, `$env:`).
+
+Hard blocks (reading `.env`, SSH private keys, cloud credentials, dumping environment secrets, disk wipes) **never** get an Allow button.
+
+## What it catches
+
+- **Hard block (no override):** disk wipers (`format`, `diskpart`, `mkfs`, `shred`, `cipher /w`, `dd of=/dev/`), system destructive commands (`rm -rf /`, `takeown /f`, `icacls /reset`), reading `.env` or SSH/cloud credentials (`id_rsa`, `id_ed25519`, `*.pem`/`*.ppk`, `.aws/credentials`, `.kube/config`, gcloud, Azure, Docker config, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `gh/hosts.yml`), environment dumps (`env`, `printenv`, `declare -x`, `Get-ChildItem Env:`, `$env:*KEY*`), and oversized commands (> 20,000 chars).
+- **Confirmable (`operguard request`):**
+  - recursive deletes outside disposable folders (`tmp`, `node_modules`, `dist`, `build`, `target`, `.venv`, etc.)
+  - pipeline deletes (`Get-ChildItem | Remove-Item`), inline Python (`shutil.rmtree`, `os.remove`, `os.unlink`) and Node (`rmSync`, `unlinkSync`, `fs.rm`) deletes, `find -delete`, `xargs rm`, `rsync --delete`
+  - nested shells (`bash -c`, `sh -c`, `pwsh -Command`, `cmd /c`) up to depth 3, and encoded PowerShell (`-enc` / `-EncodedCommand`)
+  - `git` global flags normalized (`git -C <dir>`, `-c k=v`, `--git-dir=...`, `--work-tree=...`)
+  - `git reset --hard`, `git checkout/restore .`, `git restore <file>` (allows `--staged`), `git branch -D`, `git clean -f`, force/delete/mirror/prune `git push`, `git stash drop/clear`, `git filter-branch`, `git reflog expire`, `git gc --prune=now`
+  - `curl | bash`, `wget | sh`, `iwr | iex`, `irm | iex`
+  - `gh repo delete`, `gh repo edit --visibility public`
+  - moving/copying/archiving `.env` or SSH/cloud credentials, or writing secret-looking tokens outside declared sinks
+  - file tools (`read`/`write`/`edit`/`patch`/`str_replace`/`apply_patch`), plus optional workspace write-boundary enforcement (enabled automatically in `--freebuff` mode)
+- **Fail-closed:** policy read/parse errors or hook runner failures deny the action instead of silently allowing it.
+
+## Freebuff native integration
+
+Freebuff Desktop verifies hooks installed through its UI — **never hand-edit `~/.agents/hooks.json`**, because manual edits void approval.
+
+Generate the manifest and exact `propose_hook` parameters:
+
+```powershell
+operguard init freebuff --root "C:\path\to\workspace"
+```
+
+Then propose the printed `PreToolUse` hook (`matcher: ".*"`, `timeout: 10`, `freebuffName: "operguard"`) through Freebuff Desktop and approve it once. File tools (`write_file`, `str_replace`, `apply_patch`, `read_file`) and shell tools (`run_terminal_command`, `terminal`, `process`) are all checked through `--freebuff`, which enforces workspace write boundaries automatically and emits Freebuff/Claude-compatible `PreToolUse` deny JSON plus stderr.
+
+Use `--log-shape` during testing to record JSON key paths (never values) to `payload-shape.log`.
+
+## Other agents
+
+```powershell
+# OpenCode V2 plugin (shell + file tools + PTY + risky MCP tools, fail-closed)
+operguard init opencode --root "C:\path\to\workspace"
+
+# Cursor (~/.cursor/hooks.json, backs up existing file to .bak)
+operguard init cursor --root "C:\path\to\workspace"
+
+# Claude Code (~/.claude/settings.json, backs up existing file to .bak)
+operguard init claude --root "C:\path\to\workspace"
+
+# Generate all configs at once
+operguard init all --root "C:\path\to\workspace"
+```
+
+## CLI reference
+
+```powershell
+operguard --freebuff --root <dir>     # Freebuff PreToolUse hook
+operguard --opencode --root <dir>     # OpenCode hook (--lite alias supported)
+operguard --cursor   --root <dir>     # Cursor beforeShellExecution hook
+operguard --claude   --root <dir>     # Claude Code PreToolUse hook
+operguard request --reason "..." --command '<exact>' [--cwd <dir>] [--timeout-secs 60] [--shell pwsh|cmd|bash]
+operguard init [freebuff|opencode|cursor|claude|all] [--dry-run]
+operguard policy [--write] [--strict-boundary]
+operguard doctor
+```
+
+Logs are written without secret values (clipped to 260 chars) to `%LOCALAPPDATA%\operguard\hooks.log` on Windows or `~/.local/share/operguard/hooks.log` elsewhere. Custom policies live at `%APPDATA%\operguard\policy.json` (Windows) or `~/.config/operguard/policy.json`, or pass `--policy <file>`.
+
+## Build
+
+```powershell
+cargo test
+cargo build --release
+```
+
+## Current limits
+
+- Native confirmation dialog is **Windows 11 only**; on macOS/Linux `operguard request` denies cleanly (hook checking works cross-platform).
+- Windows release binary is unsigned, so SmartScreen may warn on first run.
+- Regex-based shell inspection is much harder to bypass with `git -C`, nested shells, pipelines, and inline Python/Node deletes, but it is still not a full shell AST or OS sandbox.
+
+## License
+
+MIT
