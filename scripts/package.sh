@@ -74,7 +74,15 @@ case "$OS" in
     if command -v zip >/dev/null 2>&1; then
       (cd "$STAGE" && zip -q "$DIST/$ZIP" operguard.exe install.ps1 README.md LICENSE)
     else
-      powershell.exe -NoProfile -Command "Compress-Archive -Path '$STAGE/operguard.exe','$STAGE/install.ps1','$STAGE/README.md','$STAGE/LICENSE' -DestinationPath '$DIST/$ZIP' -Force"
+      # Git Bash paths such as /d/a/... are not valid for Compress-Archive.
+      win_path() {
+        if command -v cygpath >/dev/null 2>&1; then
+          cygpath -w "$1"
+        else
+          printf '%s' "$1"
+        fi
+      }
+      powershell.exe -NoProfile -Command "Compress-Archive -Path '$(win_path "$STAGE/operguard.exe")','$(win_path "$STAGE/install.ps1")','$(win_path "$STAGE/README.md")','$(win_path "$STAGE/LICENSE")' -DestinationPath '$(win_path "$DIST/$ZIP")' -Force"
     fi
     echo "wrote $DIST/$ZIP"
     ;;
