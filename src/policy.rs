@@ -12,6 +12,12 @@ use std::sync::OnceLock;
 pub const RIGHT_NULL: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "nul", "$null"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraRule {
+    pub pattern: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Policy {
     pub version: i64,
@@ -27,6 +33,21 @@ pub struct Policy {
     pub disposable_dirs: Vec<String>,
     pub max_command_chars: usize,
     pub dialog_timeout_secs: u64,
+    // Optional personal / workspace extensions loaded from an external policy.json
+    // (none of these are populated in the repo defaults).
+    pub trash_hint: Option<String>,
+    pub immutable_adr_dir: Option<String>,
+    pub extra_write_tools: Vec<String>,
+    pub extra_read_tools: Vec<String>,
+    pub extra_shell_tools: Vec<String>,
+    pub extra_secret_sinks: Vec<String>,
+    pub extra_protected_prefixes: Vec<String>,
+    pub extra_disposable_dirs: Vec<String>,
+    pub extra_cred_paths: Vec<String>,
+    pub extra_secret_patterns: Vec<ExtraRule>,
+    pub extra_hard_blocks: Vec<ExtraRule>,
+    pub extra_requestables: Vec<ExtraRule>,
+    pub allow_command_patterns: Vec<String>,
 }
 
 impl Default for Policy {
@@ -128,7 +149,12 @@ impl Default for Policy {
                 "report_task_check".into(),
             ],
             allowed_write_roots: vec![".".into()],
-            external_temp_roots: vec!["/tmp".into(), "/var/tmp".into(), "%TEMP%".into(), "%TMP%".into()],
+            external_temp_roots: vec![
+                "/tmp".into(),
+                "/var/tmp".into(),
+                "%TEMP%".into(),
+                "%TMP%".into(),
+            ],
             secret_sinks: vec![
                 ".env".into(),
                 ".env.*".into(),
@@ -154,7 +180,87 @@ impl Default for Policy {
             ],
             max_command_chars: 20_000,
             dialog_timeout_secs: 60,
+            trash_hint: None,
+            immutable_adr_dir: None,
+            extra_write_tools: Vec::new(),
+            extra_read_tools: Vec::new(),
+            extra_shell_tools: Vec::new(),
+            extra_secret_sinks: Vec::new(),
+            extra_protected_prefixes: Vec::new(),
+            extra_disposable_dirs: Vec::new(),
+            extra_cred_paths: Vec::new(),
+            extra_secret_patterns: Vec::new(),
+            extra_hard_blocks: Vec::new(),
+            extra_requestables: Vec::new(),
+            allow_command_patterns: Vec::new(),
         }
+    }
+}
+
+impl Policy {
+    pub fn is_read_tool(&self, tool: &str) -> bool {
+        self.read_tools
+            .iter()
+            .chain(self.extra_read_tools.iter())
+            .any(|t| t.eq_ignore_ascii_case(tool))
+    }
+
+    pub fn is_write_tool(&self, tool: &str) -> bool {
+        self.write_tools
+            .iter()
+            .chain(self.extra_write_tools.iter())
+            .any(|t| t.eq_ignore_ascii_case(tool))
+    }
+
+    pub fn is_shell_tool(&self, tool: &str) -> bool {
+        self.shell_tools
+            .iter()
+            .chain(self.extra_shell_tools.iter())
+            .any(|t| t.eq_ignore_ascii_case(tool))
+    }
+
+    pub fn is_disposable_dir(&self, name: &str) -> bool {
+        self.disposable_dirs
+            .iter()
+            .chain(self.extra_disposable_dirs.iter())
+            .any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    pub fn custom_rules_count(&self) -> usize {
+        self.extra_write_tools.len()
+            + self.extra_read_tools.len()
+            + self.extra_shell_tools.len()
+            + self.extra_secret_sinks.len()
+            + self.extra_protected_prefixes.len()
+            + self.extra_disposable_dirs.len()
+            + self.extra_cred_paths.len()
+            + self.extra_secret_patterns.len()
+            + self.extra_hard_blocks.len()
+            + self.extra_requestables.len()
+            + self.allow_command_patterns.len()
+            + usize::from(self.immutable_adr_dir.is_some())
+            + usize::from(self.trash_hint.is_some())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for pat in &self.extra_cred_paths {
+            Regex::new(pat).with_context(|| format!("invalid regex in extra_cred_paths: {pat}"))?;
+        }
+        for pat in &self.allow_command_patterns {
+            Regex::new(pat)
+                .with_context(|| format!("invalid regex in allow_command_patterns: {pat}"))?;
+        }
+        for (group, rules) in [
+            ("extra_secret_patterns", &self.extra_secret_patterns),
+            ("extra_hard_blocks", &self.extra_hard_blocks),
+            ("extra_requestables", &self.extra_requestables),
+        ] {
+            for r in rules {
+                Regex::new(&r.pattern)
+                    .with_context(|| format!("invalid regex in {group}: {}", r.pattern))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -174,7 +280,10 @@ pub fn default_config_path() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(xdg).join("operguard").join("policy.json");
     }
-    user_home().join(".config").join("operguard").join("policy.json")
+    user_home()
+        .join(".config")
+        .join("operguard")
+        .join("policy.json")
 }
 
 pub fn default_log_dir() -> PathBuf {
@@ -186,26 +295,28 @@ pub fn default_log_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("operguard");
     }
-    user_home().join(".local").join("share").join("operguard")
+    user_home()
+        .join(".local")
+        .join("share")
+        .join("operguard")
 }
 
 pub fn load_policy(explicit: Option<&Path>) -> Result<(Policy, Option<PathBuf>)> {
-    if let Some(path) = explicit {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read policy {}", path.display()))?;
-        let policy: Policy = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid policy JSON {}", path.display()))?;
-        return Ok((policy, Some(path.to_path_buf())));
-    }
-    let cfg = default_config_path();
-    if cfg.is_file() {
-        let raw = fs::read_to_string(&cfg)
-            .with_context(|| format!("failed to read policy {}", cfg.display()))?;
-        let policy: Policy = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid policy JSON {}", cfg.display()))?;
-        return Ok((policy, Some(cfg)));
-    }
-    Ok((Policy::default(), None))
+    let path = if let Some(p) = explicit {
+        Some(p.to_path_buf())
+    } else {
+        let cfg = default_config_path();
+        if cfg.is_file() { Some(cfg) } else { None }
+    };
+    let Some(path) = path else {
+        return Ok((Policy::default(), None));
+    };
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read policy {}", path.display()))?;
+    let policy: Policy = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid policy JSON {}", path.display()))?;
+    policy.validate()?;
+    Ok((policy, Some(path)))
 }
 
 fn normalized_key(k: &str) -> String {
@@ -252,6 +363,107 @@ fn find_field_rec(value: &Value, wanted: &HashSet<String>, depth: usize) -> Opti
 pub fn find_field(payload: &Value, names: &[&str]) -> Option<String> {
     let wanted: HashSet<String> = names.iter().map(|n| normalized_key(n)).collect();
     find_field_rec(payload, &wanted, 0)
+}
+
+fn collect_paths_value(value: &Value, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(200) {
+                match item {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    Value::Object(obj) => {
+                        for k in ["path", "file_path", "filePath", "target_file"] {
+                            if let Some(Value::String(s)) = obj.get(k) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                                    out.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_paths_rec(
+    value: &Value,
+    wanted: &HashSet<String>,
+    depth: usize,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    if depth > 6 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if wanted.contains(&normalized_key(k)) {
+                    collect_paths_value(v, out, seen);
+                }
+            }
+            for v in map.values() {
+                find_paths_rec(v, wanted, depth + 1, out, seen);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(50) {
+                find_paths_rec(item, wanted, depth + 1, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively collect single path strings and arrays of paths (e.g. `read_files` `paths: [...]`).
+pub fn find_paths(payload: &Value, names: &[&str]) -> Vec<String> {
+    let wanted: HashSet<String> = names.iter().map(|n| normalized_key(n)).collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    find_paths_rec(payload, &wanted, 0, &mut out, &mut seen);
+    out
+}
+
+pub fn paths_from_patch(patch: &str) -> Vec<String> {
+    static RE_ADD: OnceLock<Regex> = OnceLock::new();
+    static RE_PLUS: OnceLock<Regex> = OnceLock::new();
+    let re_add = RE_ADD
+        .get_or_init(|| Regex::new(r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$").unwrap());
+    let re_plus = RE_PLUS.get_or_init(|| Regex::new(r"^\+\+\+ b/(.+?)\s*$").unwrap());
+
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for line in patch.lines() {
+        let item = if let Some(c) = re_add.captures(line) {
+            Some(c[1].to_string())
+        } else if let Some(c) = re_plus.captures(line) {
+            let p = c[1].to_string();
+            if p == "/dev/null" { None } else { Some(p) }
+        } else {
+            None
+        };
+        if let Some(p) = item {
+            if seen.insert(p.clone()) {
+                found.push(p);
+            }
+        }
+    }
+    found
 }
 
 fn walk_keys_rec(value: &Value, prefix: &str, depth: usize, out: &mut Vec<String>) {
@@ -489,6 +701,7 @@ pub fn is_secret_sink(relative: &str, policy: &Policy) -> bool {
     policy
         .secret_sinks
         .iter()
+        .chain(policy.extra_secret_sinks.iter())
         .any(|pat| path_matches(relative, pat))
 }
 
@@ -537,55 +750,116 @@ pub fn is_allowed_write_path(root: &Path, policy: &Policy, raw_path: &str) -> bo
     false
 }
 
-fn secret_patterns() -> &'static [(&'static str, Regex)] {
-    static P: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
-    P.get_or_init(|| {
-        vec![
+struct SecretPatterns {
+    items: Vec<(&'static str, Regex)>,
+    env_key_re: Regex,
+    env_placeholder_re: Regex,
+}
+
+fn secret_patterns() -> &'static SecretPatterns {
+    static P: OnceLock<SecretPatterns> = OnceLock::new();
+    P.get_or_init(|| SecretPatterns {
+        items: vec![
             ("openai", Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}").unwrap()),
             ("anthropic", Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{20,}").unwrap()),
-            ("github", Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}").unwrap()),
-            ("github_pat", Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}").unwrap()),
+            (
+                "github",
+                Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}").unwrap(),
+            ),
+            (
+                "github_pat",
+                Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}").unwrap(),
+            ),
             ("aws", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),
             ("slack", Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}").unwrap()),
             ("google", Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap()),
-            ("stripe", Regex::new(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}").unwrap()),
+            (
+                "stripe",
+                Regex::new(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}").unwrap(),
+            ),
             (
                 "private_key",
                 Regex::new(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----").unwrap(),
             ),
-        ]
+        ],
+        env_key_re: Regex::new(
+            r"(?i)(KEY|TOKEN|SECRET|PASSWORD|PASS|API|AUTH|SESSION|COOKIE|PRIVATE)",
+        )
+        .unwrap(),
+        env_placeholder_re: Regex::new(r"(?i)(changeme|your_|example|placeholder|<|>|\.\.\.)")
+            .unwrap(),
     })
 }
 
-pub fn load_env_values(root: &Path) -> Vec<String> {
-    let env_file = root.join(".env");
-    let Ok(text) = fs::read_to_string(env_file) else {
-        return Vec::new();
-    };
+pub fn load_env_values_from_text(text: &str) -> Vec<String> {
+    let sp = secret_patterns();
     let mut vals = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || !line.contains('=') {
             continue;
         }
-        if let Some((_, v)) = trimmed.split_once('=') {
-            let v = v.trim().trim_matches(['"', '\'']);
-            if v.len() >= 16 && !v.contains(' ') {
-                vals.push(v.to_string());
-            }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim();
         }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches(['"', '\'']);
+        if !sp.env_key_re.is_match(key) {
+            continue;
+        }
+        if val.len() < 20 || val.starts_with("http://") || val.starts_with("https://") {
+            continue;
+        }
+        if sp.env_placeholder_re.is_match(val) {
+            continue;
+        }
+        vals.push(val.to_string());
     }
     vals
 }
 
-pub fn secret_hits(text: &str, env_values: &[String]) -> Vec<String> {
+pub fn load_env_values(root: &Path) -> Vec<String> {
+    let env_file = root.join(".env");
+    if !env_file.is_file() {
+        return Vec::new();
+    }
+    let Ok(bytes) = fs::read(env_file) else {
+        return Vec::new();
+    };
+    load_env_values_from_text(&String::from_utf8_lossy(&bytes))
+}
+
+pub fn secret_hits(text: &str, env_values: &[String], policy: &Policy) -> Vec<String> {
+    let sp = secret_patterns();
+    let slice = if text.len() > 2_000_000 {
+        let mut end = 2_000_000;
+        while !text.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
     let mut hits = Vec::new();
-    for (name, re) in secret_patterns() {
-        if re.is_match(text) {
+    for (name, re) in &sp.items {
+        if re.is_match(slice) {
             hits.push((*name).to_string());
         }
     }
-    if env_values.iter().any(|v| text.contains(v.as_str())) {
+    for rule in &policy.extra_secret_patterns {
+        if let Ok(re) = Regex::new(&rule.pattern) {
+            if re.is_match(slice) {
+                hits.push(rule.reason.clone());
+            }
+        }
+    }
+    if env_values
+        .iter()
+        .any(|v| !v.is_empty() && slice.contains(v.as_str()))
+    {
         hits.push("env_value".to_string());
     }
     hits

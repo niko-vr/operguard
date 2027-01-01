@@ -10,8 +10,14 @@ mod policy;
 mod prompt;
 mod rules;
 
-use policy::{default_config_path, default_log_dir, find_field, load_policy, log_error, log_event, log_shape, resolve_path, user_home};
-use rules::{GateHit, GateKind, classify_command, classify_command_with_passthrough, classify_file_tool, format_block_message};
+use policy::{
+    default_config_path, default_log_dir, find_field, find_paths, load_policy, log_error,
+    log_event, log_shape, resolve_path, user_home,
+};
+use rules::{
+    GateHit, GateKind, classify_command, classify_command_with_passthrough, classify_file_paths,
+    format_block_message,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum Mode {
@@ -248,10 +254,14 @@ fn run_hook(args: &Args) -> u8 {
         .command
         .clone()
         .or_else(|| find_field(&payload, &["command", "cmd", "script"]));
-    let path = args
-        .path
-        .clone()
-        .or_else(|| find_field(&payload, &["path", "file_path", "filePath", "target_file"]));
+    let mut paths = if let Some(p) = args.path.as_ref().filter(|s| !s.trim().is_empty()) {
+        vec![p.clone()]
+    } else {
+        find_paths(
+            &payload,
+            &["path", "file_path", "filePath", "target_file", "paths", "files"],
+        )
+    };
     let content = args.content.clone().or_else(|| {
         find_field(
             &payload,
@@ -264,10 +274,8 @@ fn run_hook(args: &Args) -> u8 {
         .unwrap_or_else(|| root.clone());
 
     let low_tool = tool.to_ascii_lowercase();
-    let is_shell_tool = low_tool.is_empty()
-        || policy.shell_tools.iter().any(|t| t.eq_ignore_ascii_case(&low_tool));
-    let is_file_tool = policy.write_tools.iter().any(|t| t.eq_ignore_ascii_case(&low_tool))
-        || policy.read_tools.iter().any(|t| t.eq_ignore_ascii_case(&low_tool));
+    let is_shell_tool = low_tool.is_empty() || policy.is_shell_tool(&low_tool);
+    let is_file_tool = policy.is_write_tool(&low_tool) || policy.is_read_tool(&low_tool);
 
     let enforce_boundary = mode == Mode::Freebuff || policy.enforce_write_boundary;
 
@@ -277,17 +285,17 @@ fn run_hook(args: &Args) -> u8 {
         } else {
             None
         }
-    } else if let Some(p) = path.as_deref().filter(|s| !s.trim().is_empty()) {
+    } else if !paths.is_empty() || (is_file_tool && content.as_deref().is_some_and(|s| !s.is_empty())) {
         let effective_tool = if low_tool.is_empty() {
             "write_file"
         } else {
             low_tool.as_str()
         };
-        classify_file_tool(
+        classify_file_paths(
             &root,
             &policy,
             effective_tool,
-            p,
+            &paths,
             content.as_deref(),
             &cwd,
             enforce_boundary,
@@ -296,7 +304,17 @@ fn run_hook(args: &Args) -> u8 {
         None
     };
 
-    let target_for_log = command.as_deref().or(path.as_deref());
+    if paths.is_empty() {
+        if let Some(p) = args.path.clone() {
+            paths.push(p);
+        }
+    }
+    let joined_paths = if paths.is_empty() {
+        None
+    } else {
+        Some(paths.join(", "))
+    };
+    let target_for_log = command.as_deref().or(joined_paths.as_deref());
     log_event(
         mname,
         if tool.is_empty() { "shell" } else { &tool },
@@ -305,7 +323,7 @@ fn run_hook(args: &Args) -> u8 {
     );
 
     if let Some(h) = hit {
-        emit_block(mode, &format_block_message(&h))
+        emit_block(mode, &format_block_message(&h, &policy))
     } else {
         emit_allow(mode)
     }
@@ -451,12 +469,12 @@ fn run_doctor(policy_path: Option<&Path>) -> u8 {
     let home = user_home();
     let cfg = policy_path.map(PathBuf::from).unwrap_or_else(default_config_path);
     let log_dir = default_log_dir();
-    let (policy_ok, policy_src) = match load_policy(policy_path) {
-        Ok((_, Some(p))) => ("ok", p.display().to_string()),
-        Ok((_, None)) => ("ok (built-in default)", cfg.display().to_string()),
+    let (policy_ok, policy_src, custom_rules) = match load_policy(policy_path) {
+        Ok((p, Some(path))) => ("ok", path.display().to_string(), p.custom_rules_count()),
+        Ok((p, None)) => ("ok (built-in default)", cfg.display().to_string(), p.custom_rules_count()),
         Err(e) => {
             eprintln!("policy error: {e:#}");
-            ("error", cfg.display().to_string())
+            ("error", cfg.display().to_string(), 0)
         }
     };
 
@@ -467,6 +485,7 @@ fn run_doctor(policy_path: Option<&Path>) -> u8 {
         "native_dialog": cfg!(windows),
         "policy_status": policy_ok,
         "policy_path": policy_src,
+        "custom_rules": custom_rules,
         "log_dir": log_dir.display().to_string(),
         "detected_configs": {
             "freebuff_hooks": home.join(".agents").join("hooks.json").is_file(),

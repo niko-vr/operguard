@@ -85,7 +85,7 @@ import {{ resolve }} from "node:path"
 const guard = {exe_js}
 const root = {root_js}
 
-const FILE_TOOLS = new Set(["read", "write", "edit", "patch", "multiedit", "read_file", "write_file"])
+const FILE_TOOLS = new Set(["read", "read_files", "write", "edit", "patch", "multiedit", "read_file", "write_file", "str_replace", "apply_patch"])
 const PTY_TOOLS = new Set(["pty_spawn", "pty_write", "terminal"])
 const MCP_RISK_RE = /(?:exec|shell|bash|terminal|command|run_script|delete|remove|read_file|write_file)/i
 
@@ -124,8 +124,8 @@ function buildPayload(event, cwd) {{
     return data ? {{ tool: "shell", command: String(data), cwd }} : null
   }}
   if (FILE_TOOLS.has(tool)) {{
+    const paths = Array.isArray(input.paths) ? input.paths.map(String) : Array.isArray(input.files) ? input.files.map(String) : []
     const path = input.path ?? input.filePath ?? input.file_path
-    if (!path) return null
     let content = ""
     if (typeof input.content === "string") content = input.content
     else if (typeof input.newString === "string") content = input.newString
@@ -133,7 +133,8 @@ function buildPayload(event, cwd) {{
     else if (Array.isArray(input.edits)) {{
       content = input.edits.map((e) => (typeof e?.newString === "string" ? e.newString : "")).join("\n")
     }}
-    return {{ tool, path: String(path), content, cwd }}
+    if (!path && paths.length === 0 && !content) return null
+    return {{ tool, ...(path ? {{ path: String(path) }} : {{}}), ...(paths.length ? {{ paths }} : {{}}), content, cwd }}
   }}
   if (MCP_RISK_RE.test(tool)) {{
     const command = input.command ?? input.cmd ?? input.script

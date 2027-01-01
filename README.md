@@ -69,7 +69,37 @@ operguard policy [--write] [--strict-boundary]
 operguard doctor
 ```
 
-Logs are written without secret values (clipped to 260 chars) to `%LOCALAPPDATA%\operguard\hooks.log` on Windows or `~/.local/share/operguard/hooks.log` elsewhere. Custom policies live at `%APPDATA%\operguard\policy.json` (Windows) or `~/.config/operguard/policy.json`, or pass `--policy <file>`.
+Logs are written without secret values (clipped to 260 chars) to `%LOCALAPPDATA%\operguard\hooks.log` on Windows or `~/.local/share/operguard/hooks.log` elsewhere.
+
+## External `policy.json` (not bundled in the repo)
+
+OperGuard works zero-config with built-in defaults. To add your own rules, protected paths, secret sinks, credential paths, ADR immutability, or allowlist overrides without modifying the source code, create `%APPDATA%\operguard\policy.json` (Windows), `~/.config/operguard/policy.json` (macOS/Linux), or pass `--policy <file>`.
+
+Every field is optional — omitted fields inherit the built-in defaults automatically (so future upgrades never break your personal file):
+
+```json
+{
+  "trash_hint": "your Recycle Bin helper",
+  "immutable_adr_dir": "docs/decisions",
+  "extra_protected_prefixes": ["data/local.db", ".project-id"],
+  "extra_secret_sinks": ["local_data/**", "backups/**"],
+  "extra_cred_paths": ["custom\\.vault$"],
+  "extra_hard_blocks": [
+    { "pattern": "\\bdrop\\s+database\\b", "reason": "DROP DATABASE is blocked" }
+  ],
+  "extra_requestables": [
+    { "pattern": "\\bterraform\\s+destroy\\b", "reason": "terraform destroy needs confirmation" }
+  ],
+  "extra_secret_patterns": [],
+  "extra_disposable_dirs": [],
+  "extra_read_tools": [],
+  "extra_write_tools": [],
+  "extra_shell_tools": [],
+  "allow_command_patterns": ["^git branch -D tmp-"]
+}
+```
+
+Invalid regexes fail closed (`exit 2`). `allow_command_patterns` only bypasses requestable rules — it can **never** override hard blocks (`.env` reads, SSH/cloud credentials, env dumps, disk wipes, or `extra_hard_blocks`).
 
 ## Build
 
