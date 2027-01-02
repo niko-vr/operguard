@@ -1,0 +1,11 @@
+Package: operguard
+Version: 0.1.4
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: libc6, libxkbcommon-x11-0, libxkbcommon0, libgl1, libx11-6
+Recommends: zenity | kdialog
+Maintainer: niko-vr
+Description: Cross-agent PreToolUse safety gate
+ OperGuard inspects agent tool calls and asks the owner to confirm risky
+ commands with a No / Explain / Allow once dialog.

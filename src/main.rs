@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 mod init;
+mod install;
 mod policy;
 mod prompt;
 mod rules;
@@ -40,7 +41,7 @@ enum InitTarget {
 
 #[derive(Subcommand)]
 enum SubCmd {
-    /// Open the native Windows No / Explain / Allow once dialog for one blocked command or file write.
+    /// Open the native No / Explain / Allow once dialog for one blocked command or file write.
     Request {
         /// Short plain-language reason why this action is needed
         #[arg(long)]
@@ -93,6 +94,15 @@ enum SubCmd {
         #[arg(long)]
         policy: Option<PathBuf>,
     },
+    /// Copy this binary into the per-user install location and print PATH help.
+    Install {
+        /// Destination file or directory (defaults to the platform user install path)
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+        /// Print what would be installed without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print or initialize the policy JSON.
     Policy {
         /// Write default policy to the config path (or --out)
@@ -112,7 +122,7 @@ enum SubCmd {
 #[command(
     name = "operguard",
     version,
-    about = "Cross-agent PreToolUse safety gate with a native Windows confirmation dialog"
+    about = "Cross-agent PreToolUse safety gate with a native confirmation dialog"
 )]
 struct Args {
     #[command(subcommand)]
@@ -424,7 +434,12 @@ fn run_approved_command(shell: &str, command: &str, cwd: &Path) -> Result<u8> {
                 c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
                 c
             } else {
-                let mut c = Command::new("sh");
+                let shell_bin = if Path::new("/bin/bash").is_file() {
+                    "bash"
+                } else {
+                    "sh"
+                };
+                let mut c = Command::new(shell_bin);
                 c.args(["-c", command]);
                 c
             }
@@ -780,6 +795,16 @@ fn run_request(
     }
 }
 
+fn prompt_backend_name() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "native-gui+osascript"
+    } else {
+        "native-gui+zenity"
+    }
+}
+
 fn run_doctor(policy_path: Option<&Path>) -> u8 {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("operguard"));
     let home = user_home();
@@ -808,7 +833,8 @@ fn run_doctor(policy_path: Option<&Path>) -> u8 {
         "version": env!("CARGO_PKG_VERSION"),
         "binary": exe.display().to_string(),
         "os": std::env::consts::OS,
-        "native_dialog": cfg!(windows),
+        "native_dialog": true,
+        "dialog_backend": prompt_backend_name(),
         "policy_status": policy_ok,
         "policy_path": policy_src,
         "custom_rules": custom_rules,
@@ -883,6 +909,15 @@ fn main() -> ExitCode {
                 Ok(()) => 0,
                 Err(err) => {
                     eprintln!("init error: {err:#}");
+                    1
+                }
+            }
+        }
+        Some(SubCmd::Install { prefix, dry_run }) => {
+            match install::run_install(prefix.as_deref(), dry_run) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("install error: {err:#}");
                     1
                 }
             }

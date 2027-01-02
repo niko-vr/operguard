@@ -1,8 +1,8 @@
 [package]
 name = "operguard"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
-description = "Cross-agent PreToolUse safety gate with a native Windows confirmation dialog (No / Explain / Allow once) for Freebuff, OpenCode, Cursor, and Claude Code."
+description = "Cross-agent PreToolUse safety gate with a native confirmation dialog (No / Explain / Allow once) for Freebuff, OpenCode, Cursor, and Claude Code."
 license = "MIT"
 repository = "https://github.com/niko-vr/operguard"
 readme = "README.md"
@@ -28,6 +28,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
 
 [profile.release]
 opt-level = "s"
